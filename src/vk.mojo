@@ -1,0 +1,195 @@
+# vk.mojo -- Mojo bindings to the C backend (shim/vk_shim.c + sdl_shim.c).
+#
+# This module replaces moderngl + pygame in the original project. It uses
+# Mojo's std.ffi external_call FFI (Mojo 1.0). The C shim is linked into
+# the executable (build.sh: `mojo build ... -Xlinker build/vk_shim.o ...`).
+#
+# Pointer-returning calls follow the documented std.ffi malloc pattern:
+# the returned Pointer[...] values are indexed with `p[unsafe_offset=i]`.
+
+from std.ffi import external_call, c_int, c_size_t
+
+# ---- event bits (sdl_shim.c) ----
+comptime VKE_EVT_QUIT = 1
+comptime VKE_EVT_ESC = 2
+comptime VKE_EVT_LCLICK = 4
+comptime VKE_EVT_RCLICK = 8
+
+# ---- vertex formats (vk_shim.c) ----
+comptime VKE_VFMT_U32_1 = 0        # "1u4"      chunk packed vertex
+comptime VKE_VFMT_U32_3 = 1         # "3u2"->u32 cloud positions
+comptime VKE_VFMT_F32_2_F32_3 = 2  # "2f 3f"     marker / water
+
+# ---- pipeline raster flags ----
+comptime VKE_PIPE_CULL = 1
+comptime VKE_PIPE_BLEND = 2
+
+# ---- lifecycle ----
+
+def vke_init(w: Int, h: Int, title: String) raises -> Int:
+    var t = title
+    var r = external_call["vke_init", c_int](
+        c_int(w), c_int(h), t.as_c_string_span()
+    )
+    return Int(r)
+
+def vke_shutdown() raises:
+    external_call["vke_shutdown", NoneType]()
+
+# ---- input ----
+
+def vke_poll_events() raises -> Int:
+    return Int(external_call["vke_poll_events", c_int]())
+
+def vke_key_down(scancode: Int) raises -> Bool:
+    return external_call["vke_key_down", c_int](c_int(scancode)) != 0
+
+def vke_trace_enabled() raises -> Int:
+    return Int(external_call["vke_trace_enabled", c_int]())
+
+def vke_env_flag(name: String) raises -> Bool:
+    # headless-debug gates (VKE_NO_WATER=1 and friends, see README)
+    var n = name
+    return external_call["vke_env_flag", c_int](
+        n.as_c_string_span()
+    ) != 0
+
+def vke_mouse_rel() raises -> Tuple[Int, Int]:
+    # one poll per frame (SDL_GetRelativeMouseState resets the counters)
+    external_call["vke_mouse_rel_poll", NoneType]()
+    var dx = Int(external_call["vke_mouse_rel_x", c_int]())
+    var dy = Int(external_call["vke_mouse_rel_y", c_int]())
+    return (dx, dy)
+
+# ---- timing ----
+
+def vke_time_poll() raises:
+    external_call["vke_time_poll", NoneType]()
+
+def vke_time_secs() raises -> Float64:
+    return Float64(external_call["vke_time_secs", Float32]())
+
+def vke_time_delta_ms() raises -> Float64:
+    return Float64(external_call["vke_time_delta_ms", Float32]())
+
+# ---- memory (game data lives in Mojo, allocated through the shim) ----
+
+def vke_malloc_u8(count: Int) raises -> Pointer[UInt8, MutUntrackedOrigin]:
+    return external_call["vke_malloc_u8", Pointer[UInt8, MutUntrackedOrigin]](
+        c_size_t(count)
+    )
+
+def vke_malloc_i32(count: Int) raises -> Pointer[Int32, MutUntrackedOrigin]:
+    return external_call["vke_malloc_i32", Pointer[Int32, MutUntrackedOrigin]](
+        c_size_t(count)
+    )
+
+def vke_malloc_f32(count: Int) raises -> Pointer[Float32, MutUntrackedOrigin]:
+    return external_call["vke_malloc_f32", Pointer[Float32, MutUntrackedOrigin]](
+        c_size_t(count)
+    )
+
+def vke_scratch_u32(bytes: Int) raises -> Pointer[UInt32, MutUntrackedOrigin]:
+    return external_call["vke_scratch_u32", Pointer[UInt32, MutUntrackedOrigin]](
+        c_size_t(bytes)
+    )
+
+def vke_scratch_f32(bytes: Int) raises -> Pointer[Float32, MutUntrackedOrigin]:
+    return external_call["vke_scratch_f32", Pointer[Float32, MutUntrackedOrigin]](
+        c_size_t(bytes)
+    )
+
+# ---- pipelines ----
+
+def vke_pipeline_create(name: String, vfmt: Int, flags: Int) raises -> Int:
+    var n = name
+    return external_call["vke_pipeline_create", Int](
+        n.as_c_string_span(), c_int(vfmt), c_int(flags)
+    )
+
+def vke_pipeline_bind(handle: Int) raises:
+    external_call["vke_pipeline_bind", NoneType](handle)
+
+# ---- uniform state ----
+
+def vke_globals_write(data: Pointer[Float32, MutUntrackedOrigin],
+                     bytes: Int) raises:
+    external_call["vke_globals_write", NoneType](
+        data, c_size_t(bytes)
+    )
+
+def vke_push_model(m: Pointer[Float32, MutUntrackedOrigin]) raises:
+    external_call["vke_push_model", NoneType](m)
+
+def vke_push_misc(x: Float32, y: Float32, z: Float32, w: Float32) raises:
+    external_call["vke_push_misc", NoneType](
+        Float32(x), Float32(y), Float32(z), Float32(w)
+    )
+
+# ---- meshes ----
+
+def vke_mesh_create(data: Pointer[UInt32, MutUntrackedOrigin],
+                   bytes: Int, vertex_count: Int) raises -> Int:
+    return external_call["vke_mesh_create", Int](
+        data, c_size_t(bytes), c_int(vertex_count)
+    )
+
+def vke_mesh_create_f32(data: Pointer[Float32, MutUntrackedOrigin],
+                        bytes: Int, vertex_count: Int) raises -> Int:
+    return external_call["vke_mesh_create", Int](
+        data, c_size_t(bytes), c_int(vertex_count)
+    )
+
+def vke_mesh_replace(handle: Int, data: Pointer[UInt32, MutUntrackedOrigin],
+                    bytes: Int, vertex_count: Int) raises:
+    external_call["vke_mesh_replace", NoneType](
+        handle, data, c_size_t(bytes), c_int(vertex_count)
+    )
+
+def vke_mesh_replace_f32(handle: Int, data: Pointer[Float32, MutUntrackedOrigin],
+                         bytes: Int, vertex_count: Int) raises:
+    external_call["vke_mesh_replace", NoneType](
+        handle, data, c_size_t(bytes), c_int(vertex_count)
+    )
+
+def vke_mesh_draw(handle: Int, vertex_count: Int) raises:
+    external_call["vke_mesh_draw", NoneType](handle, c_int(vertex_count))
+
+def vke_mesh_free(handle: Int) raises:
+    external_call["vke_mesh_free", NoneType](handle)
+
+# ---- textures ----
+
+def vke_texture_create(path: String, binding: Int) raises -> Int:
+    var p = path
+    return external_call["vke_texture_create", Int](
+        p.as_c_string_span(), c_int(binding)
+    )
+
+def vke_texture_array_create(path: String, binding: Int) raises -> Int:
+    var p = path
+    return external_call["vke_texture_array_create", Int](
+        p.as_c_string_span(), c_int(binding)
+    )
+
+# ---- frame ----
+
+def vke_begin_frame() raises -> Bool:
+    return external_call["vke_begin_frame", c_int]() != 0
+
+def vke_begin_renderpass(cr: Float32, cg: Float32, cb: Float32,
+                        ca: Float32) raises:
+    external_call["vke_begin_renderpass", NoneType](
+        Float32(cr), Float32(cg), Float32(cb), Float32(ca)
+    )
+
+def vke_end_frame() raises:
+    external_call["vke_end_frame", NoneType]()
+
+
+def vke_env_int(name: String) raises -> Int:
+    # headless-debug integer options (VKE_ONLY_CHUNK=190 etc.)
+    var n = name
+    return Int(external_call["vke_env_int", c_int](
+        n.as_c_string_span()
+    ))
