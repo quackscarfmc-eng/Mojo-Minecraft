@@ -74,6 +74,19 @@ Keeping it smooth and playable at that scale:
   with thousands of chunk meshes. All vertex buffers are sub-allocated
   from 64 MiB HOST_VISIBLE blocks with a first-fit free list (edits
   recycle regions), a few allocations total.
+* **Race-free uniform updates** (`shim/vk_shim.c`) — the globals UBO
+  (m_proj / m_view / u_time) is HOST_VISIBLE memory read by every draw.
+  The original port wrote it from the game loop *before* the frame
+  fence wait; on real GPUs that write can land while the previous frame
+  is still executing, so part of that frame renders with the old view
+  and part with the new one — seen in game as parts of the world
+  flickering in and out of existence while looking around (software
+  rasterizers like lavapipe snapshot uniforms at record time, which is
+  why headless testing never reproduced it). The shim now stages the
+  write in `vke_globals_write()` and flushes it in `vke_begin_frame()`
+  right after the fence wait, when the GPU is provably idle;
+  `vke_mesh_replace()` likewise waits for the in-flight frame before
+  touching live vertex memory during voxel edits.
 * **Fog-matched culling** — the distance fog was retuned for the bigger
   world (1 - exp2(-3e-6 d^2): ~21% haze at 300 blocks, horizon melts
   ~1400), and the default render distance covers the whole island so

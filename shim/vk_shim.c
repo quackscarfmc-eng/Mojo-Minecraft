@@ -1045,11 +1045,40 @@ static void snap_write_file(int frame_no)
     g_snap_pending = 0;
 }
 
+/* ---- globals UBO staging -------------------------------------------
+ * The globals UBO (m_proj/m_view/u_time) is HOST_VISIBLE|HOST_COHERENT
+ * and is read by every draw of every pipeline. The game loop calls
+ * pipelines.update() -> vke_globals_write() BEFORE vke_begin_frame(),
+ * so a direct write could land while the PREVIOUS frame was still
+ * executing: draws before the write rendered with the old view, draws
+ * after it with the new view, and the presented frame was torn in two
+ * -- in game this showed up as "parts of the world flicker in and out
+ * of existence" while looking around. vke_globals_write() therefore
+ * only STAGES the bytes; vke_begin_frame() flushes them into the
+ * mapped UBO right after the fence wait, when the GPU is provably
+ * idle and this frame's draws have not been submitted yet. */
+static float g_globals_stage[GLOBALS_UBO_BYTES / 4];
+static size_t g_globals_stage_bytes = 0;
+
+/* 1 between vkQueueSubmit(frame) and the fence wait in the next
+ * vke_begin_frame(): live GPU memory (UBO, mesh vertex buffers) must
+ * not be written while a frame is in flight. */
+static int g_gpu_busy = 0;
+
+static void globals_flush_pending(void)
+{
+    if (g_globals_stage_bytes == 0) return;
+    memcpy(ubo_map, g_globals_stage, g_globals_stage_bytes);
+    g_globals_stage_bytes = 0;
+}
+
 int vke_begin_frame(void)
 {
     if (vkWaitForFences(dev, 1, &frame_fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
         return 0;
     vkResetFences(dev, 1, &frame_fence);
+    g_gpu_busy = 0;              /* previous frame has fully retired */
+    globals_flush_pending();     /* publish the new view: GPU idle here */
 
     /* the fence is signaled by vkQueueSubmit below; passing it here as
      * well would leave two pending signals on one fence (undefined
@@ -1151,6 +1180,7 @@ void vke_end_frame(void)
     si.pSignalSemaphores = &sem_rnd;
     if (vkQueueSubmit(queue_graphics, 1, &si, frame_fence) != VK_SUCCESS)
         fatal("vkQueueSubmit");
+    g_gpu_busy = 1;   /* frame in flight: defer live-memory writes */
 
     /* snapshot: the copy was recorded in this submit; dump after it retires */
     if (g_snap_pending != 0) {
@@ -1199,8 +1229,12 @@ void vke_end_frame(void)
 
 void vke_globals_write(const float *data, size_t bytes)
 {
+    /* stage only; the mapped UBO is touched in vke_begin_frame() once
+     * the previous frame has retired (see the staging note above) */
     if (bytes > GLOBALS_UBO_BYTES) bytes = GLOBALS_UBO_BYTES;
-    memcpy(ubo_map, data, bytes);
+    if (bytes == 0) return;
+    memcpy(g_globals_stage, data, bytes);
+    g_globals_stage_bytes = bytes;
 }
 
 void vke_push_model(const float *m16)
@@ -1696,6 +1730,14 @@ void vke_mesh_replace(int64_t handle, const void *data, size_t bytes,
     MeshSlot *m = &g_meshes[handle - 1];
     if (!m->used) return;
     if (bytes == 0) return;
+    /* live vertex memory: if the previous frame is still executing it
+     * would read a half-updated mesh (torn chunk for one frame). Wait
+     * for it first -- a no-op once the GPU is idle, and skipped before
+     * the first submit, when the fence has never been signaled. */
+    if (g_gpu_busy) {
+        vkWaitForFences(dev, 1, &frame_fence, VK_TRUE, UINT64_MAX);
+        g_gpu_busy = 0;
+    }
     if (bytes <= m->acap) {
         /* fits the current region (also covers same-size rebuilds:
          * voxel edits change the mesh by a few faces at most) */
