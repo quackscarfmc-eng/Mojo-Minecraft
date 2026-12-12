@@ -34,7 +34,9 @@ struct Scene:
         self.voxel_marker.build()
         self.water.build()
         self.clouds.build(state)
-        self.world.build_chunk_mesh()
+        # upload=True: send every non-empty chunk mesh to the GPU (the
+        # VKE_BENCH path builds the same world without a GPU, see main.mojo)
+        self.world.build_chunk_mesh(True)
 
     def update(mut self, cam: Camera) raises:
         self.world.update(cam)

@@ -72,10 +72,19 @@ def vke_time_secs() raises -> Float64:
 def vke_time_delta_ms() raises -> Float64:
     return Float64(external_call["vke_time_delta_ms", Float32]())
 
+def vke_time_ns() raises -> Int:
+    # monotonic nanoseconds (VKE_BENCH world-build timings)
+    return Int(external_call["vke_time_ns", Int]())
+
 # ---- memory (game data lives in Mojo, allocated through the shim) ----
 
 def vke_malloc_u8(count: Int) raises -> Pointer[UInt8, MutUntrackedOrigin]:
     return external_call["vke_malloc_u8", Pointer[UInt8, MutUntrackedOrigin]](
+        c_size_t(count)
+    )
+
+def vke_malloc_u32(count: Int) raises -> Pointer[UInt32, MutUntrackedOrigin]:
+    return external_call["vke_malloc_u32", Pointer[UInt32, MutUntrackedOrigin]](
         c_size_t(count)
     )
 
@@ -88,6 +97,12 @@ def vke_malloc_f32(count: Int) raises -> Pointer[Float32, MutUntrackedOrigin]:
     return external_call["vke_malloc_f32", Pointer[Float32, MutUntrackedOrigin]](
         c_size_t(count)
     )
+
+def vke_free(ptr: Pointer[UInt8, MutUntrackedOrigin]) raises:
+    external_call["vke_free", NoneType](ptr)
+
+def vke_free_u32(ptr: Pointer[UInt32, MutUntrackedOrigin]) raises:
+    external_call["vke_free", NoneType](ptr)
 
 def vke_scratch_u32(bytes: Int) raises -> Pointer[UInt32, MutUntrackedOrigin]:
     return external_call["vke_scratch_u32", Pointer[UInt32, MutUntrackedOrigin]](

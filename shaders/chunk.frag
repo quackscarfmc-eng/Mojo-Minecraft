@@ -35,9 +35,13 @@ void main() {
     if (frag_world_pos.y < globals.params.x) tex_col *= vec3(0.0, 0.3, 1.0);
 
     //fog
+    // extreme-scale retune: the original constant (1e-5) saturated at
+    // ~1000 blocks -- tuned for a 960-wide world, it erased the giant
+    // ridgelines this generator builds 300-800 blocks out. 3e-6 keeps
+    // ~21% haze at 300, ~59% at 600 and melts the horizon (~96%) at 1400.
     float fog_dist = gl_FragCoord.z / gl_FragCoord.w;
     tex_col = mix(tex_col, globals.bg_color_center.rgb,
-                  (1.0 - exp2(-0.00001 * fog_dist * fog_dist)));
+                  (1.0 - exp2(-0.000003 * fog_dist * fog_dist)));
 
     tex_col = pow(tex_col, inv_gamma);
     fragColor = vec4(tex_col, 1.0);

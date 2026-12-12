@@ -23,18 +23,21 @@
 #include <math.h>
 #include <unistd.h>
 #include <signal.h>
+#include <time.h>
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
 
-#define MAX_MESHES   1024
+#define MAX_MESHES   65536
 #define MAX_PIPES    16
 #define MAX_TEXTURES 8
 #define GLOBALS_UBO_BYTES  160    /* mat4, mat4, vec4, vec4 (std140)  */
 #define PUSH_RANGE_BYTES    80    /* mat4 m_model + vec4 misc          */
 
 typedef struct { int used; VkBuffer buf; VkDeviceMemory mem;
-                 void *mapped; size_t cap; } MeshSlot;
+                 void *mapped; size_t cap;
+                 /* arena sub-allocation (mem == VK_NULL_HANDLE when set) */
+                 int arena_block; size_t arena_off; size_t acap; } MeshSlot;
 typedef struct { int used; VkPipeline pipe; } PipeSlot;
 typedef struct { int used; VkImage img; VkDeviceMemory mem;
                  VkImageView view; } TexSlot;
@@ -82,6 +85,7 @@ static float *ubo_map = NULL;
 
 /* ---- object tables ---- */
 static MeshSlot g_meshes[MAX_MESHES];
+static int g_mesh_next = 0;   /* free-slot scan hint (create is O(1) amortized) */
 static PipeSlot g_pipes[MAX_PIPES];
 static TexSlot g_textures[MAX_TEXTURES];
 
@@ -114,6 +118,18 @@ static void fatal(const char *what)
 {
     fprintf(stderr, "[vke] fatal: %s\n", what);
     exit(1);
+}
+
+/* mesh vertex-memory arena (defined below, ahead of vke_shutdown) */
+static void arena_destroy(void);
+
+/* monotonic wall clock in nanoseconds (used by the Mojo side for the
+ * VKE_BENCH world-build timings; independent of SDL/Vulkan init) */
+int64_t vke_time_ns(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000 + (int64_t)ts.tv_nsec;
 }
 
 /* ------------------------------------------------------------------ */
@@ -908,6 +924,7 @@ void vke_shutdown(void)
     for (int i = 0; i < MAX_MESHES; i++) {
         if (g_meshes[i].used) vke_mesh_free(i + 1);
     }
+    arena_destroy();   /* mesh vertex-memory blocks (see mesh arena) */
     for (int i = 0; i < MAX_PIPES; i++) {
         if (g_pipes[i].used) vkDestroyPipeline(dev, g_pipes[i].pipe, NULL);
     }
@@ -1426,32 +1443,242 @@ void vke_pipeline_bind(int64_t handle)
     g_pipe_bound = 1;
 }
 
+/* ---- mesh vertex-memory arena --------------------------------------
+ * One vkAllocateMemory per mesh runs into the device limit
+ * maxMemoryAllocationCount (commonly 4096) as soon as the world holds
+ * thousands of chunk meshes. All mesh vertex buffers are therefore
+ * sub-allocated out of a handful of large HOST_VISIBLE|HOST_COHERENT
+ * blocks, with a first-fit free list (rounded to 256-byte classes) so
+ * voxel-edit rebuilds reuse freed regions instead of leaking space.
+ * ------------------------------------------------------------------ */
+#define ARENA_BLOCK_BYTES ((size_t)64 * 1024 * 1024)   /* 64 MiB */
+#define ARENA_MAX_BLOCKS  96                            /* 6 GiB cap */
+
+typedef struct {
+    VkDeviceMemory mem;
+    uint8_t *mapped;
+    size_t size;
+    size_t bump;          /* next never-allocated offset */
+} ArenaBlock;
+
+typedef struct ArenaNode {   /* free-region list (first-fit, coalesced) */
+    struct ArenaNode *next;
+    int block;
+    size_t off, size;
+} ArenaNode;
+
+static ArenaBlock g_arena[ARENA_MAX_BLOCKS];
+static int g_arena_count = 0;
+static uint32_t g_arena_type = 0xFFFFFFFFu;  /* memory type of block 0 */
+static ArenaNode *g_arena_free = NULL;
+
+static ArenaBlock *arena_new_block(size_t bytes, uint32_t type_bits)
+{
+    if (g_arena_count >= ARENA_MAX_BLOCKS) return NULL;
+    ArenaBlock *b = &g_arena[g_arena_count];
+    uint32_t type = find_memory_type(type_bits,
+                                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                     VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (type == 0xFFFFFFFFu) return NULL;
+    VkMemoryAllocateInfo ai = {0};
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize = (VkDeviceSize)bytes;
+    ai.memoryTypeIndex = type;
+    if (vkAllocateMemory(dev, &ai, NULL, &b->mem) != VK_SUCCESS)
+        return NULL;
+    if (vkMapMemory(dev, b->mem, 0, bytes, 0, (void **)&b->mapped) != VK_SUCCESS) {
+        vkFreeMemory(dev, b->mem, NULL);
+        b->mem = VK_NULL_HANDLE;
+        return NULL;
+    }
+    b->size = bytes;
+    b->bump = 0;
+    if (g_arena_type == 0xFFFFFFFFu) g_arena_type = type;
+    g_arena_count++;
+    return b;
+}
+
+/* first-fit from the free list, else bump from a block, else new block.
+ * sizes/offsets are 256-byte aligned so rebuilds of similar mesh sizes
+ * recycle each other's regions. */
+static int arena_alloc(size_t bytes, size_t align, int *out_block,
+                       size_t *out_off)
+{
+    if (align < 256) align = 256;
+    bytes = (bytes + 255) & ~(size_t)255;
+
+    ArenaNode **pp = &g_arena_free;
+    for (ArenaNode *n = g_arena_free; n; n = n->next) {
+        size_t a = (n->off + align - 1) & ~(align - 1);
+        size_t pad = a - n->off;
+        if (n->size >= pad + bytes) {
+            int blk = n->block;
+            size_t tail = n->size - pad - bytes;
+            if (tail >= 256) {
+                /* keep the tail as a free node, drop the consumed head */
+                n->off = a + bytes;
+                n->size = tail;
+            } else {
+                /* consume the whole node (tail too small to track) */
+                *pp = n->next;
+                free(n);
+            }
+            *out_block = blk;
+            *out_off = a;
+            return 0;
+        }
+        pp = &n->next;
+    }
+    for (int i = 0; i < g_arena_count; i++) {
+        ArenaBlock *b = &g_arena[i];
+        size_t a = (b->bump + align - 1) & ~(align - 1);
+        if (a + bytes <= b->size) {
+            b->bump = a + bytes;
+            *out_block = i;
+            *out_off = a;
+            return 0;
+        }
+    }
+    size_t want = ARENA_BLOCK_BYTES;
+    if (want < bytes + align + 4096)
+        want = (bytes + align + 0xFFFFF) & ~(size_t)0xFFFFF;
+    if (!arena_new_block(want, 0xFFu)) return -1;
+    ArenaBlock *b = &g_arena[g_arena_count - 1];
+    size_t a = (b->bump + align - 1) & ~(align - 1);
+    b->bump = a + bytes;
+    *out_block = g_arena_count - 1;
+    *out_off = a;
+    return 0;
+}
+
+static void arena_free_region(int block, size_t off, size_t size)
+{
+    if (block < 0) return;
+    size = (size + 255) & ~(size_t)255;
+    /* coalesce with adjacent free regions of the same block */
+    for (ArenaNode *n = g_arena_free; n; n = n->next) {
+        if (n->block != block) continue;
+        if (n->off + n->size == off) { n->size += size; return; }
+        if (off + size == n->off) { n->off = off; n->size += size; return; }
+    }
+    ArenaNode *n = (ArenaNode *)malloc(sizeof(ArenaNode));
+    if (!n) return;   /* leak the region rather than crash */
+    n->block = block; n->off = off; n->size = size;
+    n->next = g_arena_free;
+    g_arena_free = n;
+}
+
+static void arena_destroy(void)
+{
+    while (g_arena_free) {
+        ArenaNode *n = g_arena_free;
+        g_arena_free = n->next;
+        free(n);
+    }
+    for (int i = 0; i < g_arena_count; i++) {
+        if (g_arena[i].mem != VK_NULL_HANDLE) {
+            vkUnmapMemory(dev, g_arena[i].mem);
+            vkFreeMemory(dev, g_arena[i].mem, NULL);
+            g_arena[i].mem = VK_NULL_HANDLE;
+        }
+    }
+    g_arena_count = 0;
+    g_arena_type = 0xFFFFFFFFu;
+}
+
 /* ------------------------------------------------------------------ */
 /* meshes (host-visible vertex buffers)                               */
 /* ------------------------------------------------------------------ */
 
 static int mesh_alloc_buffer(MeshSlot *m, size_t bytes)
 {
-    if (create_buffer((VkDeviceSize)bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
-                      VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                      &m->buf, &m->mem, &m->mapped) != 0)
+    if (bytes < 4) bytes = 4;
+    VkBufferCreateInfo ci = {0};
+    ci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    ci.size = (VkDeviceSize)bytes;
+    ci.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+    ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(dev, &ci, NULL, &m->buf) != VK_SUCCESS)
         return -1;
+
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(dev, m->buf, &req);
+    size_t align = (size_t)req.alignment;
+    size_t rbytes = (size_t)req.size;
+    if (rbytes < bytes) rbytes = bytes;
+
+    /* primary path: sub-allocate from the arena (few vkAllocateMemory
+     * calls total, regardless of mesh count) */
+    if (g_arena_count == 0 ||
+        ((g_arena_type != 0xFFFFFFFFu) &&
+         ((req.memoryTypeBits >> g_arena_type) & 1u))) {
+        int blk; size_t off;
+        if (arena_alloc(rbytes, align, &blk, &off) == 0) {
+            if (vkBindBufferMemory(dev, m->buf, g_arena[blk].mem,
+                                   (VkDeviceSize)off) == VK_SUCCESS) {
+                m->arena_block = blk;
+                m->arena_off = off;
+                m->acap = (rbytes + 255) & ~(size_t)255;
+                m->mapped = g_arena[blk].mapped + off;
+                m->mem = VK_NULL_HANDLE;
+                m->cap = bytes;
+                return 0;
+            }
+            arena_free_region(blk, off, rbytes);
+        }
+    }
+
+    /* fallback: one dedicated allocation (the original behavior) */
+    VkMemoryAllocateInfo ai = {0};
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = find_memory_type(req.memoryTypeBits,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (ai.memoryTypeIndex == 0xFFFFFFFFu) return -1;
+    if (vkAllocateMemory(dev, &ai, NULL, &m->mem) != VK_SUCCESS) return -1;
+    vkBindBufferMemory(dev, m->buf, m->mem, 0);
+    if (vkMapMemory(dev, m->mem, 0, req.size, 0, &m->mapped) != VK_SUCCESS)
+        return -1;
+    m->arena_block = -1;
+    m->acap = (size_t)req.size;
     m->cap = bytes;
     return 0;
+}
+
+static void mesh_release_memory(MeshSlot *m)
+{
+    if (m->arena_block >= 0) {
+        arena_free_region(m->arena_block, m->arena_off, m->acap);
+        m->arena_block = -1;
+        m->arena_off = 0;
+        m->acap = 0;
+    } else if (m->mem != VK_NULL_HANDLE) {
+        vkUnmapMemory(dev, m->mem);
+        vkFreeMemory(dev, m->mem, NULL);
+        m->mem = VK_NULL_HANDLE;
+    }
+    m->mapped = NULL;
 }
 
 int64_t vke_mesh_create(const void *data, size_t bytes, uint32_t vertex_count)
 {
     (void)vertex_count; /* count is tracked on the Mojo side */
-    for (int i = 0; i < MAX_MESHES; i++) {
+    for (int k = 0; k < MAX_MESHES; k++) {
+        int i = (g_mesh_next + k) % MAX_MESHES;
         if (!g_meshes[i].used) {
             MeshSlot *m = &g_meshes[i];
             m->used = 1;
-            if (mesh_alloc_buffer(m, bytes < 4 ? 4 : bytes) != 0) {
+            m->buf = VK_NULL_HANDLE;
+            m->mem = VK_NULL_HANDLE;
+            m->arena_block = -1;
+            m->arena_off = 0;
+            m->acap = 0;
+            if (mesh_alloc_buffer(m, bytes) != 0) {
                 m->used = 0;
                 return 0;
             }
+            g_mesh_next = (i + 1) % MAX_MESHES;
             if (data && bytes)
                 memcpy(m->mapped, data, bytes);
             return i + 1;
@@ -1469,14 +1696,32 @@ void vke_mesh_replace(int64_t handle, const void *data, size_t bytes,
     MeshSlot *m = &g_meshes[handle - 1];
     if (!m->used) return;
     if (bytes == 0) return;
-    if (bytes > m->cap) {
-        /* the previous frame may still be executing: finish it before
-         * destroying the buffer (rebuilds happen between frames) */
-        vkWaitForFences(dev, 1, &frame_fence, VK_TRUE, UINT64_MAX);
-        vkDestroyBuffer(dev, m->buf, NULL);
-        vkFreeMemory(dev, m->mem, NULL);
-        if (mesh_alloc_buffer(m, bytes) != 0)
-            fatal("mesh realloc");
+    if (bytes <= m->acap) {
+        /* fits the current region (also covers same-size rebuilds:
+         * voxel edits change the mesh by a few faces at most) */
+        memcpy(m->mapped, data, bytes);
+        return;
+    }
+    /* grow: the previous frame may still be executing; finish it before
+     * swapping the buffer/region underneath it */
+    vkWaitForFences(dev, 1, &frame_fence, VK_TRUE, UINT64_MAX);
+    VkBuffer old_buf = m->buf;
+    int old_blk = m->arena_block;
+    size_t old_off = m->arena_off, old_acap = m->acap;
+    VkDeviceMemory old_mem = m->mem;
+    int old_was_arena = (m->arena_block >= 0);
+    m->buf = VK_NULL_HANDLE;
+    m->mem = VK_NULL_HANDLE;
+    m->arena_block = -1;
+    if (mesh_alloc_buffer(m, bytes) != 0)
+        fatal("mesh realloc");
+    if (old_buf != VK_NULL_HANDLE)
+        vkDestroyBuffer(dev, old_buf, NULL);
+    if (old_was_arena)
+        arena_free_region(old_blk, old_off, old_acap);
+    else if (old_mem != VK_NULL_HANDLE) {
+        vkUnmapMemory(dev, old_mem);
+        vkFreeMemory(dev, old_mem, NULL);
     }
     memcpy(m->mapped, data, bytes);
 }
@@ -1500,13 +1745,16 @@ void vke_mesh_free(int64_t handle)
     MeshSlot *m = &g_meshes[handle - 1];
     if (!m->used) return;
     vkWaitForFences(dev, 1, &frame_fence, VK_TRUE, UINT64_MAX);
-    vkDestroyBuffer(dev, m->buf, NULL);
-    vkFreeMemory(dev, m->mem, NULL);
+    if (m->buf != VK_NULL_HANDLE)
+        vkDestroyBuffer(dev, m->buf, NULL);
+    mesh_release_memory(m);
     m->used = 0;
     m->buf = VK_NULL_HANDLE;
     m->mem = VK_NULL_HANDLE;
     m->mapped = NULL;
     m->cap = 0;
+    int idx = (int)(handle - 1);
+    if (idx < g_mesh_next) g_mesh_next = idx;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1734,6 +1982,10 @@ uint8_t  *vke_malloc_u8(size_t count)  { return (uint8_t *)xmalloc(count); }
 uint32_t *vke_malloc_u32(size_t count) { return (uint32_t *)xmalloc(count * 4); }
 int32_t  *vke_malloc_i32(size_t count) { return (int32_t *)xmalloc(count * 4); }
 float    *vke_malloc_f32(size_t count) { return (float *)xmalloc(count * 4); }
+
+/* free a vke_malloc_* block (used for per-build scratch like the mesh
+ * builder's padded neighborhood array) */
+void vke_free(void *p) { free(p); }
 
 static void *scratch_ensure(size_t bytes)
 {

@@ -111,11 +111,14 @@ struct Player(ImplicitlyCopyable):
 
     def init_physics(mut self,
                      world_voxels: Pointer[UInt8, MutUntrackedOrigin]) raises:
-        # resolve the spawn: find a surface column near the world center
-        # whose headroom keeps the player AABB collision-free, and center
-        # the body mid-cell (x+0.5, z+0.5) so the 0.6-wide box starts
-        # inside a single column instead of straddling a block boundary
-        # (the original PLAYER_POS height CHUNK_SIZE is only the fallback)
+        # resolve the spawn: find a dry-land surface column near the world
+        # center whose headroom keeps the player AABB collision-free, and
+        # center the body mid-cell (x+0.5, z+0.5) so the 0.6-wide box
+        # starts inside a single column instead of straddling a block
+        # boundary (the original PLAYER_POS height CHUNK_SIZE is only the
+        # fallback). The extreme-scale island has ~27% ocean coverage and
+        # rivers cutting through it, so the ring search goes out to 40
+        # blocks and rejects columns at or below the water line.
         var x = Int(self.pos[0])
         var z = Int(self.pos[2])
         var spawn_x = Float64(x) + 0.5
@@ -123,8 +126,8 @@ struct Player(ImplicitlyCopyable):
         var spawn_y = Float64(CHUNK_SIZE)
 
         var found = False
-        # ring search (r = 0..16 blocks) around the requested spawn column
-        for r in range(0, 17):
+        # ring search (r = 0..40 blocks) around the requested spawn column
+        for r in range(0, 41):
             for dx in range(-r, r + 1):
                 for dz in range(-r, r + 1):
                     if abs(dx) != r and abs(dz) != r:
@@ -147,6 +150,10 @@ struct Player(ImplicitlyCopyable):
                         y -= 1
                     if surface < 0:
                         continue    # void column
+                    # dry land only: at/below the water line the spawn would
+                    # start submerged (ocean floor / river bed)
+                    if surface <= 6:
+                        continue
                     # two blocks of headroom (the AABB is 1.8 tall)
                     if surface + 2 > WORLD_H * CHUNK_SIZE - 1:
                         continue

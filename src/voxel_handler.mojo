@@ -83,7 +83,8 @@ def get_voxel_id(world_voxels: Pointer[UInt8, MutUntrackedOrigin],
 
 def add_voxel(mut handler: VoxelHandler,
               mut chunks: List[Chunk],
-              world_voxels: Pointer[UInt8, MutUntrackedOrigin]) raises:
+              world_voxels: Pointer[UInt8, MutUntrackedOrigin],
+              heightmap: Pointer[Int32, MutUntrackedOrigin]) raises:
     if handler.voxel_id != 0:
         # check voxel id along normal
         var result = get_voxel_id(
@@ -109,17 +110,17 @@ def add_voxel(mut handler: VoxelHandler,
                     ") place_at_chunk=", result.chunk_index,
                     " voxel_idx=", result.voxel_index,
                     " id=", handler.new_voxel_id,
-                    " old_count=", chunks[result.chunk_index].mesh.mesh.count,
+                    " old_count=", chunks[result.chunk_index].mesh.surface.count,
                 )
             world_voxels[
                 unsafe_offset=result.chunk_index * CHUNK_VOL + result.voxel_index
             ] = UInt8(handler.new_voxel_id)
-            chunks[result.chunk_index].build_mesh(world_voxels)
+            chunks[result.chunk_index].build_mesh(world_voxels, heightmap, True)
             if dbg:
                 print(
                     "[voxel] add after rebuild: new_count=",
-                    chunks[result.chunk_index].mesh.mesh.count,
-                    " handle=", chunks[result.chunk_index].mesh.mesh.handle,
+                    chunks[result.chunk_index].mesh.surface.count,
+                    " handle=", chunks[result.chunk_index].mesh.surface.handle,
                 )
 
             # was it an empty chunk
@@ -129,15 +130,17 @@ def add_voxel(mut handler: VoxelHandler,
 
 def rebuild_adj_chunk(mut chunks: List[Chunk],
                       world_voxels: Pointer[UInt8, MutUntrackedOrigin],
+                      heightmap: Pointer[Int32, MutUntrackedOrigin],
                       adj_x: Int, adj_y: Int, adj_z: Int) raises:
     var index = get_chunk_index(adj_x, adj_y, adj_z)
     if index != -1:
-        chunks[index].build_mesh(world_voxels)
+        chunks[index].build_mesh(world_voxels, heightmap, True)
 
 
 def rebuild_adjacent_chunks(mut handler: VoxelHandler,
                             mut chunks: List[Chunk],
-                            world_voxels: Pointer[UInt8, MutUntrackedOrigin]) raises:
+                            world_voxels: Pointer[UInt8, MutUntrackedOrigin],
+                            heightmap: Pointer[Int32, MutUntrackedOrigin]) raises:
     var lx = Int(handler.voxel_local_pos[0])
     var ly = Int(handler.voxel_local_pos[1])
     var lz = Int(handler.voxel_local_pos[2])
@@ -146,24 +149,25 @@ def rebuild_adjacent_chunks(mut handler: VoxelHandler,
     var wz = Int(handler.voxel_world_pos[2])
 
     if lx == 0:
-        rebuild_adj_chunk(chunks, world_voxels, wx - 1, wy, wz)
+        rebuild_adj_chunk(chunks, world_voxels, heightmap, wx - 1, wy, wz)
     elif lx == CHUNK_SIZE - 1:
-        rebuild_adj_chunk(chunks, world_voxels, wx + 1, wy, wz)
+        rebuild_adj_chunk(chunks, world_voxels, heightmap, wx + 1, wy, wz)
 
     if ly == 0:
-        rebuild_adj_chunk(chunks, world_voxels, wx, wy - 1, wz)
+        rebuild_adj_chunk(chunks, world_voxels, heightmap, wx, wy - 1, wz)
     elif ly == CHUNK_SIZE - 1:
-        rebuild_adj_chunk(chunks, world_voxels, wx, wy + 1, wz)
+        rebuild_adj_chunk(chunks, world_voxels, heightmap, wx, wy + 1, wz)
 
     if lz == 0:
-        rebuild_adj_chunk(chunks, world_voxels, wx, wy, wz - 1)
+        rebuild_adj_chunk(chunks, world_voxels, heightmap, wx, wy, wz - 1)
     elif lz == CHUNK_SIZE - 1:
-        rebuild_adj_chunk(chunks, world_voxels, wx, wy, wz + 1)
+        rebuild_adj_chunk(chunks, world_voxels, heightmap, wx, wy, wz + 1)
 
 
 def remove_voxel(mut handler: VoxelHandler,
                  mut chunks: List[Chunk],
-                 world_voxels: Pointer[UInt8, MutUntrackedOrigin]) raises:
+                 world_voxels: Pointer[UInt8, MutUntrackedOrigin],
+                 heightmap: Pointer[Int32, MutUntrackedOrigin]) raises:
     if handler.voxel_id != 0:
         var dbg = False
         try:
@@ -177,29 +181,30 @@ def remove_voxel(mut handler: VoxelHandler,
                 " world_pos=(", handler.voxel_world_pos[0], ",",
                 handler.voxel_world_pos[1], ",", handler.voxel_world_pos[2], ")",
                 " id=", handler.voxel_id,
-                " old_count=", chunks[handler.chunk_index].mesh.mesh.count,
+                " old_count=", chunks[handler.chunk_index].mesh.surface.count,
             )
         world_voxels[
             unsafe_offset=handler.chunk_index * CHUNK_VOL + handler.voxel_index
         ] = UInt8(0)
 
-        chunks[handler.chunk_index].build_mesh(world_voxels)
+        chunks[handler.chunk_index].build_mesh(world_voxels, heightmap, True)
         if dbg:
             print(
                 "[voxel] after rebuild: new_count=",
-                chunks[handler.chunk_index].mesh.mesh.count,
-                " handle=", chunks[handler.chunk_index].mesh.mesh.handle,
+                chunks[handler.chunk_index].mesh.surface.count,
+                " handle=", chunks[handler.chunk_index].mesh.surface.handle,
             )
-        rebuild_adjacent_chunks(handler, chunks, world_voxels)
+        rebuild_adjacent_chunks(handler, chunks, world_voxels, heightmap)
 
 
 def set_voxel(mut handler: VoxelHandler,
               mut chunks: List[Chunk],
-              world_voxels: Pointer[UInt8, MutUntrackedOrigin]) raises:
+              world_voxels: Pointer[UInt8, MutUntrackedOrigin],
+              heightmap: Pointer[Int32, MutUntrackedOrigin]) raises:
     if handler.interaction_mode:
-        add_voxel(handler, chunks, world_voxels)
+        add_voxel(handler, chunks, world_voxels, heightmap)
     else:
-        remove_voxel(handler, chunks, world_voxels)
+        remove_voxel(handler, chunks, world_voxels, heightmap)
 
 
 def switch_mode(mut handler: VoxelHandler):

@@ -1,7 +1,22 @@
-# settings.mojo -- translated from settings.py (all values identical).
+# settings.mojo -- world/engine constants.
 #
-# Python module-level constants -> Mojo `comptime` (compile-time) values.
-# Derived trig constants were precomputed so no comptime math calls are
+# EXTREME-SCALE UPDATE (world generation stretched to the engine's limits):
+# The original translation kept the Python game's 960 x 96 x 960 world
+# (800 chunks of 48^3). This build multiplies the playable volume ~10x:
+#
+#   chunks        800      -> 27,648   (48 x 12 x 48 grid)
+#   chunk size    48^3     -> 32^3     (power-of-two: // and % become
+#                                       shifts/masks in the meshing hot path)
+#   world size    960x96x960 -> 1536 x 384 x 1536  (906M voxels, 2.36M columns)
+#   max terrain   ~96      -> ~372     (ridged mountain ranges with snow
+#                                       giants, deep valleys, grand caves)
+#
+# CHUNK_SIZE must stay <= 63: the packed chunk vertex format stores local
+# x/y/z in 6 bits each (shaders/chunk.vert), and face vertices pack x+1
+# (== CHUNK_SIZE at the border). 32 keeps that comfortable and makes every
+# chunk index computation a bit-shift.
+#
+# Derived trig constants are precomputed so no comptime math calls are
 # needed (values below are the exact Float64 results of the Python
 # expressions in the original file).
 
@@ -23,15 +38,19 @@ comptime SEED = 16
 comptime MAX_RAY_DIST = 6
 
 # chunk
-comptime CHUNK_SIZE = 48
+comptime CHUNK_SIZE = 32
 comptime H_CHUNK_SIZE = CHUNK_SIZE // 2
 comptime CHUNK_AREA = CHUNK_SIZE * CHUNK_SIZE
 comptime CHUNK_VOL = CHUNK_AREA * CHUNK_SIZE
-comptime CHUNK_SPHERE_RADIUS: Float64 = 41.569219381653056  # 24 * sqrt(3)
+comptime CHUNK_SHIFT = 5                       # log2(CHUNK_SIZE)
+comptime CHUNK_MASK = CHUNK_SIZE - 1           # CHUNK_SIZE - 1 (bit mask)
+comptime CHUNK_SPHERE_RADIUS: Float64 = 27.712812921102035  # 16 * sqrt(3)
 
 # world
-comptime WORLD_W = 20
-comptime WORLD_H = 2
+# 48 x 12 x 48 chunks = 27,648 chunks = 1536 x 384 x 1536 voxels.
+# Voxel storage: WORLD_VOL * CHUNK_VOL bytes ~= 864 MiB.
+comptime WORLD_W = 48
+comptime WORLD_H = 12
 comptime WORLD_D = WORLD_W
 comptime WORLD_AREA = WORLD_W * WORLD_D
 comptime WORLD_VOL = WORLD_AREA * WORLD_H
@@ -40,14 +59,35 @@ comptime WORLD_VOL = WORLD_AREA * WORLD_H
 comptime CENTER_XZ = WORLD_W * H_CHUNK_SIZE
 comptime CENTER_Y = WORLD_H * H_CHUNK_SIZE
 
+# world extents in blocks (player physics bounds)
+comptime WORLD_BX = WORLD_W * CHUNK_SIZE
+comptime WORLD_BY = WORLD_H * CHUNK_SIZE
+comptime WORLD_BZ = WORLD_D * CHUNK_SIZE
+
 # camera
 comptime ASPECT_RATIO: Float64 = 1.7777777777777777  # 1600 / 900
 comptime FOV_DEG = 50
 comptime V_FOV: Float64 = 0.8726646259971648  # glm.radians(50)
 comptime H_FOV: Float64 = 1.3843406825850273  # 2*atan(tan(v/2)*aspect)
 comptime NEAR: Float64 = 0.1
-comptime FAR: Float64 = 2000.0
+comptime FAR: Float64 = 2400.0  # world diagonal (1536*sqrt(2) ~= 2172) + margin
 comptime PITCH_MAX: Float64 = 1.5533430342749532  # glm.radians(89)
+
+# chunk render distance (blocks, center-to-center), matched to the chunk
+# fog: chunk.frag (retuned for the extreme scale) fades terrain as
+# 1 - exp2(-3e-6 * d^2) -- ~96% at 1400 and ~99.99% at the world diagonal
+# (2172), so the whole island fits inside the fog envelope: the distance
+# cull never pops visibly and the frustum test does the real work. The
+# above-ground frame stays cheap because cave meshes are skipped entirely
+# (see RENDER_DIST_CAVE). Lower VKE_RENDER_DIST on slow GPUs.
+comptime RENDER_DIST_DEFAULT: Float64 = 2000.0
+
+# render distance for cave-only chunks (blocks). Caves are sealed under an
+# 8-block crust, so they are only drawn while the camera is itself below
+# the crust -- and then only nearby: cave walls occlude everything past a
+# few dozen blocks, so a short radius is visually lossless while bounding
+# the worst-case underground frame.
+comptime RENDER_DIST_CAVE: Float64 = 256.0
 
 # player
 comptime PLAYER_SPEED = 0.005
@@ -79,14 +119,16 @@ comptime SNOW = 5
 comptime LEAVES = 6
 comptime WOOD = 7
 
-# terrain levels
-comptime SNOW_LVL = 54
-comptime STONE_LVL = 49
-comptime DIRT_LVL = 40
-comptime GRASS_LVL = 8
-comptime SAND_LVL = 7
+# terrain levels -- retuned for the 384-block-tall world (surface banding:
+# the top voxel of each column is classified by its dithered height ry):
+#   sand < 9 <= grass < 56 <= dirt < 72 <= stone < 180 <= snow
+comptime SNOW_LVL = 180
+comptime STONE_LVL = 72
+comptime DIRT_LVL = 56
+comptime GRASS_LVL = 9
+comptime SAND_LVL = 8
 
-# tree settings
+# tree settings (trees grow on grass below DIRT_LVL only)
 comptime TREE_PROBABILITY: Float64 = 0.02
 comptime TREE_WIDTH = 4
 comptime TREE_HEIGHT = 8
@@ -95,11 +137,11 @@ comptime TREE_H_HEIGHT = TREE_HEIGHT // 2
 
 # water
 comptime WATER_LINE: Float64 = 5.6
-comptime WATER_AREA = 4800  # 5 * CHUNK_SIZE * WORLD_W
+comptime WATER_AREA = 7680  # 5 * CHUNK_SIZE * WORLD_W (ocean to the horizon)
 
 # cloud
 comptime CLOUD_SCALE = 25
-comptime CLOUD_HEIGHT = 192  # WORLD_H * CHUNK_SIZE * 2
+comptime CLOUD_HEIGHT = 448  # above the tallest terrain (384) + headroom
 
 # SDL scancodes used for input (verified against SDL_scancode.h)
 comptime SDL_SCANCODE_A = 4

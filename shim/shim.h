@@ -59,12 +59,14 @@ int   vke_env_int(const char *name);    /* VKE_ONLY_CHUNK=190 style options */
 void  vke_time_poll(void);
 float vke_time_secs(void);        /* seconds since init        */
 float vke_time_delta_ms(void);    /* ms since last time_poll  */
+int64_t vke_time_ns(void);        /* monotonic ns (VKE_BENCH)  */
 
 /* ---- memory helpers (Mojo allocates game data through these) ---- */
 uint8_t  *vke_malloc_u8(size_t count);
 uint32_t *vke_malloc_u32(size_t count);
 int32_t  *vke_malloc_i32(size_t count);
 float    *vke_malloc_f32(size_t count);
+void      vke_free(void *ptr);       /* release a vke_malloc_* block */
 uint32_t *vke_scratch_u32(size_t bytes);   /* growable shared build scratch */
 float    *vke_scratch_f32(size_t bytes);
 

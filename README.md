@@ -3,7 +3,8 @@
 A 1:1 translation of [StanislavPetrovV/Minecraft](https://github.com/StanislavPetrovV/Minecraft)
 ("Voxel Engine (like Minecraft) in Python and OpenGL") into the
 [Mojo](https://mojolang.org) language, with the OpenGL rendering backend
-(moderngl) replaced by a Vulkan backend.
+(moderngl) replaced by a Vulkan backend — **now with an extreme-scale
+world generator** (see the next section).
 
 Controls: **WASD + mouse + SPACE (jump)** in the default walk mode
 (with gravity and block collision — see below); **F** toggles the
@@ -19,6 +20,74 @@ Mojo + Vulkan + SDL2  (all game logic in Mojo; a thin C shim performs the
                        raw Vulkan/SDL calls via dlopen, driven from Mojo
                        through Mojo 1.0's std.ffi external_call FFI)
 ```
+
+## Extreme-scale world update
+
+The original translation kept the Python game's 960 x 96 x 960 world
+(800 chunks of 48^3, island terrain capped at ~96 blocks). This build
+stretches the playable volume **~10x** and redesigns the generator around
+it (the 1:1 port is preserved in git history):
+
+|                        | before            | now                              |
+|------------------------|-------------------|----------------------------------|
+| chunk size             | 48^3              | 32^3 (power-of-two: // and % become shifts/masks) |
+| chunk grid             | 20 x 2 x 20       | 48 x 12 x 48                     |
+| world size             | 960 x 96 x 960    | **1536 x 384 x 1536** (906M voxels) |
+| voxel storage          | 88 MB             | ~864 MiB flat byte array         |
+| max terrain height     | ~96               | **372** (ridged alpine ranges, snow above y=180) |
+| chunk meshes           | 800               | 5,743 non-empty (~95M vertices, ~363 MiB) |
+| world build time       | —                 | ~1.1 s terrain + ~0.6 s meshing (single core) |
+
+Terrain shape (`src/terrain_gen.mojo`): domain-warped continental noise,
+a mountain-mass mask, two sharpened ridged octaves (up to 260 + 95 blocks
+of ridgeline), a river/valley carve network and a radial island falloff
+into an ocean floor — tuned against a Python prototype (seed 16: ~27%
+ocean, mean height ~45, ~9% of the island above y=120, ~4% snow-capped).
+Caves are one squashed OpenSimplex field sampled on a step-4 lattice and
+trilinearly interpolated (~1/100 of the noise3 calls of a per-voxel
+field), sealed under an 8-block crust so they never breach the surface.
+Trees span vertical chunk boundaries correctly.
+
+Keeping it smooth and playable at that scale:
+
+* **Column-major generation** — each 32x32 chunk column (384 tall) is
+  generated in one pass sharing the height field and the cave lattice.
+* **Padded-neighborhood mesher** (`src/meshes/chunk_mesh_builder.mojo`) —
+  each chunk's 34^3 neighborhood is copied once and all neighbor/AO taps
+  become flat array reads (no divisions, no cross-chunk math). Verified
+  **bit-identical** to the 1:1-ported mesher over the whole world by
+  `tools/mesh_equivalence_test.mojo` (compares the sorted vertex
+  multisets of every non-empty chunk; the two meshers visit voxels in a
+  different order, which is irrelevant to rendering).
+* **Surface/cave mesh split** — every chunk emits TWO vertex streams:
+  the *surface* stream (faces whose air cell is at/above the carve
+  ceiling — terrain skin, cliffs, canopies) and the *cave* stream
+  (sealed cavern interiors). Cave streams are drawn only while the
+  camera is itself below the carve ceiling (one `get_height` call per
+  frame decides), and then only within a short radius — cave walls
+  occlude everything past a few dozen blocks anyway. Above ground this
+  removes ~2/3 of all vertices (60M of 95M) with zero visual
+  difference; player-dug pockets above the crust stay in the surface
+  stream so digging always shows solid hole walls.
+* **Mesh memory arena** (`shim/vk_shim.c`) — one `vkAllocateMemory` per
+  mesh hits the `maxMemoryAllocationCount` device limit (commonly 4096)
+  with thousands of chunk meshes. All vertex buffers are sub-allocated
+  from 64 MiB HOST_VISIBLE blocks with a first-fit free list (edits
+  recycle regions), a few allocations total.
+* **Fog-matched culling** — the distance fog was retuned for the bigger
+  world (1 - exp2(-3e-6 d^2): ~21% haze at 300 blocks, horizon melts
+  ~1400), and the default render distance covers the whole island so
+  the cull never pops; the frustum test does the real work.
+  `VKE_RENDER_DIST=<blocks>` adjusts it at runtime.
+* **VKE_BENCH=1** builds the whole world headlessly (no window, no GPU,
+  no uploads) and prints generation/meshing times, height/ocean/snow
+  statistics, the surface/cave vertex split and draw-load upper bounds —
+  the numbers above come from it.
+* Above ground the whole frame is ~1.5-2k frustum-culled draw calls and
+  ~10M vertices; it runs interactively even on lavapipe (the software
+  rasterizer) at ~15-30 fps on two cores. Chunk edits rebuild exactly
+  the owning chunk (the slot == chunk_index invariant the original
+  Python relied on) plus boundary neighbors, in ~1 ms.
 
 ## Why a C shim?
 
@@ -546,7 +615,23 @@ installed by `./build.sh`).
 * `VKE_NO_CLOUDS=1` / `VKE_NO_WATER=1` / `VKE_NO_MARKER=1` — skip one
   scene subsystem (isolates which pipeline draws an artifact; also
   `vke_env_flag("VKE_...")` is the generic C-side gate).
+* `VKE_RENDER_DIST=<blocks>` — chunk render distance override (default
+  2000: the whole island; the cave streams always use the short 256-block
+  cave radius while the camera is underground).
+* `VKE_BENCH=1` — headless world-build benchmark (no window, no GPU):
+  builds terrain + all chunk meshes and prints timings, world statistics
+  and draw-load bounds, then exits.
 * `VKE_VALIDATION=1` — enable the Khronos validation layer.
+
+## Tools added with the extreme-scale update
+
+* `tools/mesh_equivalence_test.mojo` — regression tripwire for the
+  padded-neighborhood mesher: rebuilds the whole world and compares, for
+  every non-empty chunk, the sorted vertex multiset of the new mesher
+  (surface + cave streams combined) against the original 1:1-ported
+  mesher recovered from git history. Run it with the same link line as
+  the game (`mojo build tools/mesh_equivalence_test.mojo -I src
+  -Xlinker build/vk_shim.o ... -o build/meshtest`).
 
 ## Credits
 

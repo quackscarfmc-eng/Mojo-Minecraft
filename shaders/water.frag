@@ -17,7 +17,9 @@ void main() {
 
     // fog
     float fog_dist = gl_FragCoord.z / gl_FragCoord.w;
-    float alpha = mix(0.5, 0.0, 1.0 - exp(-0.000002 * fog_dist * fog_dist));
+    // extreme-scale retune: the ocean now stretches thousands of blocks;
+    // soften the alpha fade (2e-6 -> 6e-7) so distant water stays visible
+    float alpha = mix(0.5, 0.0, 1.0 - exp(-0.0000006 * fog_dist * fog_dist));
 
     // gamma corretion
     tex_col = pow(tex_col, inv_gamma);
