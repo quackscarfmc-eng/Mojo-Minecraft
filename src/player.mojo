@@ -11,10 +11,16 @@
 # The camera rides EYE_HEIGHT above the feet, so looking/aiming (the
 # voxel ray cast starts at cam.position) behaves like Minecraft.
 #
+# INFINITE-WORLD UPDATE: collision queries resolve voxels through the
+# streamed WorldGrid (unloaded columns read as air; the streaming radius
+# is far beyond reach of any movement speed). The spawn search uses the
+# noise height function first (terrain_gen.find_spawn), then refines the
+# exact standing spot on the generated terrain. Below y = 0 the physics
+# see an invisible bedrock floor, so a dug-through column cannot drop
+# the player into an endless void.
+#
 # Mojo has no class inheritance, so `class Player(Camera)` becomes
 # composition: Player owns a Camera and forwards movement calls.
-# handle_event (voxel add/remove on clicks) moved to main.mojo, which
-# routes the event bits straight into the world's voxel handler.
 
 from std.math import cos, sin, sqrt, floor
 
@@ -24,11 +30,12 @@ from settings import (
     PLAYER_SPEED, MOUSE_SENSITIVITY,
     WALK_SPEED, GRAVITY, JUMP_SPEED, MAX_FALL_SPEED,
     PLAYER_HW, PLAYER_HEIGHT, EYE_HEIGHT,
-    CENTER_XZ, CHUNK_SIZE, CHUNK_AREA, CHUNK_VOL,
-    WORLD_W, WORLD_H, WORLD_D, WORLD_AREA,
+    CHUNK_SIZE, WORLD_H, CHUNK_SHIFT, WORLD_BY,
     SDL_SCANCODE_W, SDL_SCANCODE_S, SDL_SCANCODE_A, SDL_SCANCODE_D,
     SDL_SCANCODE_Q, SDL_SCANCODE_E, SDL_SCANCODE_F, SDL_SCANCODE_SPACE,
 )
+from worldgrid import WorldGrid, grid_is_solid, grid_voxel_id
+from settings import GRASS, SAND, DIRT, STONE, SNOW
 from vk import vke_key_down, vke_mouse_rel, vke_trace_enabled
 
 # shrink the AABB by this much so exact integer boundaries (standing
@@ -47,30 +54,7 @@ comptime PHYS_SKIN: Float64 = 1e-4
 comptime MAX_PHYS_DT: Float64 = 0.05
 
 
-def is_solid(world_voxels: Pointer[UInt8, MutUntrackedOrigin],
-             x: Int, y: Int, z: Int) -> Bool:
-    # voxel at world integer coords; outside the world = not solid
-    # (falling off the world edge drops into the void, like Minecraft)
-    if x < 0 or y < 0 or z < 0:
-        return False
-    if x >= WORLD_W * CHUNK_SIZE or y >= WORLD_H * CHUNK_SIZE:
-        return False
-    if z >= WORLD_D * CHUNK_SIZE:
-        return False
-    var cx = x // CHUNK_SIZE
-    var cy = y // CHUNK_SIZE
-    var cz = z // CHUNK_SIZE
-    var chunk_index = cx + WORLD_W * cz + WORLD_AREA * cy
-    var lx = x - cx * CHUNK_SIZE
-    var ly = y - cy * CHUNK_SIZE
-    var lz = z - cz * CHUNK_SIZE
-    var voxel_index = lx + CHUNK_SIZE * lz + CHUNK_AREA * ly
-    return Int(
-        world_voxels[unsafe_offset=chunk_index * CHUNK_VOL + voxel_index]
-    ) != 0
-
-
-def box_collides(world_voxels: Pointer[UInt8, MutUntrackedOrigin],
+def box_collides(grid: WorldGrid,
                  px: Float64, py: Float64, pz: Float64) -> Bool:
     # does the player AABB (centered on px/pz, feet at py) overlap a solid
     # voxel? The box spans [px-HW, px+HW] x [py, py+H] x [pz-HW, pz+HW].
@@ -83,9 +67,19 @@ def box_collides(world_voxels: Pointer[UInt8, MutUntrackedOrigin],
     for yy in range(y0, y1 + 1):
         for xx in range(x0, x1 + 1):
             for zz in range(z0, z1 + 1):
-                if is_solid(world_voxels, xx, yy, zz):
+                if grid_is_solid(grid, xx, yy, zz):
                     return True
     return False
+
+
+def column_surface(grid: WorldGrid, tx: Int, tz: Int) -> Int:
+    # top of the highest solid block in a column, or -1 when all air
+    var y = WORLD_BY - 1
+    while y >= 0:
+        if grid_is_solid(grid, tx, y, tz):
+            return y + 1
+        y -= 1
+    return -1
 
 
 struct Player(ImplicitlyCopyable):
@@ -98,10 +92,8 @@ struct Player(ImplicitlyCopyable):
     var f_was_down: Bool  # edge detection for the F toggle
 
     def __init__(out self):
-        # position=PLAYER_POS=(CENTER_XZ, CHUNK_SIZE, CENTER_XZ), yaw=-90
-        var pos = vec3(
-            Float32(CENTER_XZ), Float32(CHUNK_SIZE), Float32(CENTER_XZ)
-        )
+        # position is set by the spawn search before the world builds
+        var pos = vec3(8.5, Float32(CHUNK_SIZE), 8.5)
         self.cam = Camera(pos, -90.0, 0.0)
         self.pos = pos
         self.vel_y = 0.0
@@ -109,16 +101,23 @@ struct Player(ImplicitlyCopyable):
         self.fly_mode = False
         self.f_was_down = False
 
-    def init_physics(mut self,
-                     world_voxels: Pointer[UInt8, MutUntrackedOrigin]) raises:
-        # resolve the spawn: find a dry-land surface column near the world
-        # center whose headroom keeps the player AABB collision-free, and
-        # center the body mid-cell (x+0.5, z+0.5) so the 0.6-wide box
+    def set_spawn(mut self, sx: Float64, sz: Float64):
+        # main.mojo runs terrain_gen.find_spawn() before the world builds
+        # and hands the dry-land column here
+        self.pos = vec3(Float32(sx), Float32(CHUNK_SIZE), Float32(sz))
+        self.cam.position = vec3(
+            Float32(sx), Float32(CHUNK_SIZE) + Float32(EYE_HEIGHT),
+            Float32(sz),
+        )
+
+    def init_physics(mut self, grid: WorldGrid) raises:
+        # resolve the spawn: find a dry-land surface column near the
+        # spawn point whose headroom keeps the player AABB collision-free,
+        # and center the body mid-cell (x+0.5, z+0.5) so the 0.6-wide box
         # starts inside a single column instead of straddling a block
-        # boundary (the original PLAYER_POS height CHUNK_SIZE is only the
-        # fallback). The extreme-scale island has ~27% ocean coverage and
-        # rivers cutting through it, so the ring search goes out to 40
-        # blocks and rejects columns at or below the water line.
+        # boundary. The infinite world can spawn near oceans, rivers and
+        # mountain walls, so the ring search goes out to 40 blocks and
+        # rejects columns at or below the water line.
         var x = Int(self.pos[0])
         var z = Int(self.pos[2])
         var spawn_x = Float64(x) + 0.5
@@ -134,35 +133,29 @@ struct Player(ImplicitlyCopyable):
                         continue    # ring cells only
                     var tx = x + dx
                     var tz = z + dz
-                    if tx < 0 or tz < 0:
-                        continue
-                    if tx >= WORLD_W * CHUNK_SIZE:
-                        continue
-                    if tz >= WORLD_D * CHUNK_SIZE:
-                        continue
-                    # surface = top of the highest solid block in the column
-                    var y = WORLD_H * CHUNK_SIZE - 1
-                    var surface = -1
-                    while y >= 0:
-                        if is_solid(world_voxels, tx, y, tz):
-                            surface = y + 1
-                            break
-                        y -= 1
+                    # surface = top of the highest solid block in the column;
+                    # reject tree canopies (leaves/wood) so the player does
+                    # not spawn on top of a tree
+                    var surface = column_surface(grid, tx, tz)
                     if surface < 0:
                         continue    # void column
+                    var top_id = grid_voxel_id(grid, tx, surface - 1, tz)
+                    if top_id != GRASS and top_id != SAND and top_id != DIRT \
+                        and top_id != STONE and top_id != SNOW:
+                        continue
                     # dry land only: at/below the water line the spawn would
                     # start submerged (ocean floor / river bed)
                     if surface <= 6:
                         continue
                     # two blocks of headroom (the AABB is 1.8 tall)
-                    if surface + 2 > WORLD_H * CHUNK_SIZE - 1:
+                    if surface + 2 > WORLD_BY - 1:
                         continue
-                    if is_solid(world_voxels, tx, surface, tz):
+                    if grid_is_solid(grid, tx, surface, tz):
                         continue
-                    if is_solid(world_voxels, tx, surface + 1, tz):
+                    if grid_is_solid(grid, tx, surface + 1, tz):
                         continue
                     # AABB centered mid-cell must be entirely clear
-                    if not box_collides(world_voxels, Float64(tx) + 0.5,
+                    if not box_collides(grid, Float64(tx) + 0.5,
                                         Float64(surface), Float64(tz) + 0.5):
                         spawn_x = Float64(tx) + 0.5
                         spawn_y = Float64(surface)
@@ -177,12 +170,9 @@ struct Player(ImplicitlyCopyable):
         if not found:
             # fallback: top of the center column's surface (the physics
             # clamps will eject the body from any overlap on frame one)
-            var y = WORLD_H * CHUNK_SIZE - 1
-            while y >= 0:
-                if is_solid(world_voxels, x, y, z):
-                    spawn_y = Float64(y + 1)
-                    break
-                y -= 1
+            var surface = column_surface(grid, x, z)
+            if surface >= 0:
+                spawn_y = Float64(surface)
 
         self.pos = vec3(
             Float32(spawn_x), Float32(spawn_y), Float32(spawn_z)
@@ -193,14 +183,14 @@ struct Player(ImplicitlyCopyable):
         )
 
     def update(mut self,
-               world_voxels: Pointer[UInt8, MutUntrackedOrigin],
+               grid: WorldGrid,
                delta_time: Float64) raises:
         self.mouse_control()
         self.fly_toggle()
         if self.fly_mode:
             self.fly_control(delta_time)
         else:
-            self.walk_control(world_voxels, delta_time)
+            self.walk_control(grid, delta_time)
         self.cam.update()
 
     def mouse_control(mut self) raises:
@@ -251,7 +241,7 @@ struct Player(ImplicitlyCopyable):
         )
 
     def walk_control(mut self,
-                     world_voxels: Pointer[UInt8, MutUntrackedOrigin],
+                     grid: WorldGrid,
                      delta_time: Float64) raises:
         var dt = delta_time * 0.001  # ms -> seconds
         if dt > MAX_PHYS_DT:        # first-frame spike (world build time)
@@ -313,9 +303,9 @@ struct Player(ImplicitlyCopyable):
         # voxel was placed into the player, or a bad spawn), eject upward
         # to the first free spot instead of letting the axis clamps
         # operate from inside a block (which teleports through walls)
-        if box_collides(world_voxels, px, py, pz):
+        if box_collides(grid, px, py, pz):
             for k in range(1, 5):
-                if not box_collides(world_voxels, px, py + Float64(k), pz):
+                if not box_collides(grid, px, py + Float64(k), pz):
                     py += Float64(k)
                     self.vel_y = 0.0
                     self.on_ground = True
@@ -323,7 +313,7 @@ struct Player(ImplicitlyCopyable):
 
         if abs(dx) > 1e-9:
             var nx = px + dx
-            if not box_collides(world_voxels, nx, py, pz):
+            if not box_collides(grid, nx, py, pz):
                 px = nx
             else:
                 var flush = px
@@ -339,13 +329,13 @@ struct Player(ImplicitlyCopyable):
                     if f < px:
                         flush = f
                 if flush != px and not box_collides(
-                    world_voxels, flush, py, pz
+                    grid, flush, py, pz
                 ):
                     px = flush
 
         if abs(dz) > 1e-9:
             var nz = pz + dz
-            if not box_collides(world_voxels, px, py, nz):
+            if not box_collides(grid, px, py, nz):
                 pz = nz
             else:
                 var flush = pz
@@ -360,7 +350,7 @@ struct Player(ImplicitlyCopyable):
                     if f < pz:
                         flush = f
                 if flush != pz and not box_collides(
-                    world_voxels, px, py, flush
+                    grid, px, py, flush
                 ):
                     pz = flush
 
@@ -375,12 +365,12 @@ struct Player(ImplicitlyCopyable):
             var landed = False
             for _ in range(steps):
                 var ty = cy + step
-                if box_collides(world_voxels, px, ty, pz):
+                if box_collides(grid, px, ty, pz):
                     # land on top of the block below (only if that spot
                     # is actually free -- low ceilings must not swallow
                     # the head into an overhang)
                     var land = floor(ty + PHYS_SKIN) + 1.0
-                    if not box_collides(world_voxels, px, land, pz):
+                    if not box_collides(grid, px, land, pz):
                         py = land
                         self.vel_y = 0.0
                         self.on_ground = True
@@ -397,7 +387,7 @@ struct Player(ImplicitlyCopyable):
                 py = cy
                 self.on_ground = False
         else:
-            if box_collides(world_voxels, px, ny, pz):
+            if box_collides(grid, px, ny, pz):
                 self.vel_y = 0.0  # bonk: head hit the ceiling
             else:
                 py = ny
@@ -411,7 +401,7 @@ struct Player(ImplicitlyCopyable):
         # headless debug (VKE_TRACE>=1): the resolved position must never
         # sit inside the terrain -- an overlap here means a collision bug
         if vke_trace_enabled() > 0 and box_collides(
-            world_voxels, Float64(px), Float64(py), Float64(pz)
+            grid, Float64(px), Float64(py), Float64(pz)
         ):
             # list the overlapping solid cells for the trace
             var x0 = Int(floor(px - PLAYER_HW + PHYS_SKIN))
@@ -424,7 +414,7 @@ struct Player(ImplicitlyCopyable):
             for yy in range(y0, y1 + 1):
                 for xx in range(x0, x1 + 1):
                     for zz in range(z0, z1 + 1):
-                        if is_solid(world_voxels, xx, yy, zz):
+                        if grid_is_solid(grid, xx, yy, zz):
                             cells += String(
                                 "(") + String(xx) + String(",") + String(yy) + String(",") + String(zz) + String(")")
             print(

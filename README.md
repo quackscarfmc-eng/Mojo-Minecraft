@@ -3,13 +3,16 @@
 A 1:1 translation of [StanislavPetrovV/Minecraft](https://github.com/StanislavPetrovV/Minecraft)
 ("Voxel Engine (like Minecraft) in Python and OpenGL") into the
 [Mojo](https://mojolang.org) language, with the OpenGL rendering backend
-(moderngl) replaced by a Vulkan backend — **now with an extreme-scale
-world generator** (see the next section).
+(moderngl) replaced by a Vulkan backend — **now an infinite, streamed,
+procedurally generated world** (see the next section).
 
 Controls: **WASD + mouse + SPACE (jump)** in the default walk mode
 (with gravity and block collision — see below); **F** toggles the
 original free-fly camera (**WASDQE** + mouse); left mouse removes a voxel,
-right mouse switches remove/add mode, ESC quits.
+right mouse switches remove/add mode. **ESC opens the settings menu**
+(render-distance slider + RESUME + EXIT GAME) and pauses the player;
+quitting happens through the menu's EXIT GAME button or the window close
+button — ESC no longer quits the game.
 
 ```
 Python + moderngl + pygame + numba + PyGLM + opensimplex
@@ -21,12 +24,80 @@ Mojo + Vulkan + SDL2  (all game logic in Mojo; a thin C shim performs the
                        through Mojo 1.0's std.ffi external_call FFI)
 ```
 
-## Extreme-scale world update
+## Infinite world update (streamed terrain + settings menu)
+
+The previous iteration generated a finite 1536 x 384 x 1536 island at
+startup. This build replaces it with an **endless procedurally generated
+world that streams around the player**, plus an **ESC settings menu**:
+
+* **No world edge.** The radial island falloff is replaced by a
+  low-frequency continent/ocean mask (~1.6 km wavelength): walking any
+  direction crosses endless coastlines, continents, mountain ranges
+  (still up to y=372 with snow caps), rivers and cave systems. Terrain
+  height is a pure function of (seed, x, z), so the world is identical
+  no matter when a chunk is generated.
+* **Per-column determinism.** The old generator consumed one global RNG
+  stream in build order — wrong for on-demand generation. Every chunk
+  column now derives its own RNG seed from (SEED, cx, cz) via splitmix64,
+  so biome dither and tree placement are reproducible; verified by the
+  headless stream test (a column is unloaded, regenerated and compared
+  byte-for-byte).
+* **Streamed voxel storage** (`src/worldgrid.mojo`). The flat 905M-voxel
+  world array is gone. Chunk columns (32 x 384 x 32) live in a pool
+  addressed by an open-addressing (cx, cz) hash table; each column
+  stores voxel bytes only up to its local terrain maximum (air above is
+  implicit, and player builds above the stored range grow the
+  allocation). Column buffers are explicitly zeroed (malloc reuse would
+  otherwise surface stale bytes as phantom blocks).
+* **Streaming world loop** (`src/world.mojo`). Every frame, columns are
+  generated nearest-ring-first out to `render distance + 2` chunks under
+  a ~4 ms budget, chunk meshes are built out to the render distance once
+  their full 8-neighborhood exists (another ~4 ms budget), and columns
+  beyond a hysteresis ring are freed (meshes + voxel buffers). Walking
+  never outruns the loader; memory stays bounded (the headless walk
+  test crosses 1,560 blocks in 260 frames and keeps ~460 live columns).
+* **Runtime render distance.** The render distance is a live setting
+  (2..32 chunks, default 12, `VKE_RENDER_DIST=<chunks>` overrides the
+  default): the ESC slider applies it immediately — raising it starts
+  loading the new rings, lowering it trims them — and the distance fog
+  coefficient is recomputed per frame (~90% opacity at the render
+  distance) so the streaming frontier stays hidden at any setting.
+* **ESC settings menu** (`src/ui.mojo`, `shaders/ui.vert/frag`). ESC
+  pauses the player (movement + mouse look; the pointer is freed), dims
+  the world and shows a panel with the render-distance slider (drag it,
+  or click -/+), RESUME and EXIT GAME. It is a dedicated Vulkan pipeline:
+  rect + text quads (pos2 + uv2 + rgba4 vertices) baked into one dynamic
+  vertex buffer, a monospace font atlas (assets/font_atlas.png, generated
+  by `scripts/make_font_atlas.py` at descriptor binding 4), pixel-space
+  NDC math via push constants, alpha blending and no depth interaction.
+  Menu interactions: click + drag on the slider track sets the value,
+  -/+ step by one chunk, RESUME resumes, EXIT GAME quits.
+* **World that follows the player.** The water plane re-centers on the
+  camera every frame (UVs derived from world coordinates, snapped to
+  whole blocks — no texture swim), and the cloud layer rebuilds from
+  world-space noise around the player when they stray >8 km (the pattern
+  itself is world-fixed). Spawning searches outward from the origin for
+  dry land via the noise height function, then refines the exact standing
+  spot on the generated terrain (tree canopies rejected).
+* **Verification.** `VKE_BENCH=1` builds a finite region of the infinite
+  world headlessly (generation/meshing timings, height/ocean/snow stats,
+  draw-load bounds; `VKE_BENCH_R=<chunks>` sets the region radius).
+  `VKE_STREAM_TEST=1` runs a full headless integration test of the
+  streaming pipeline: spawn loading, voxel lookups vs `get_height`,
+  regeneration determinism, a 260-frame streaming walk with unload
+  accounting, and ray-cast voxel edits — prints PASS/FAIL per check.
+  The visual checks (menu layout, terrain, water/clouds, ESC open/close,
+  slider + RESUME + EXIT interactions) were captured under Xvfb +
+  lavapipe using the `VKE_SNAP` + `VKE_AUTO_*` hooks below.
+
+## Extreme-scale world update (previous iteration, generator design notes)
 
 The original translation kept the Python game's 960 x 96 x 960 world
-(800 chunks of 48^3, island terrain capped at ~96 blocks). This build
-stretches the playable volume **~10x** and redesigns the generator around
-it (the 1:1 port is preserved in git history):
+(800 chunks of 48^3, island terrain capped at ~96 blocks). That build
+stretched the playable volume **~10x** and redesigned the generator around
+it (the 1:1 port is preserved in git history; the fixed grid itself has
+since been replaced by the streamed infinite world above — this section
+documents the generator/mesher design that carried over):
 
 |                        | before            | now                              |
 |------------------------|-------------------|----------------------------------|
@@ -87,20 +158,22 @@ Keeping it smooth and playable at that scale:
   right after the fence wait, when the GPU is provably idle;
   `vke_mesh_replace()` likewise waits for the in-flight frame before
   touching live vertex memory during voxel edits.
-* **Fog-matched culling** — the distance fog was retuned for the bigger
-  world (1 - exp2(-3e-6 d^2): ~21% haze at 300 blocks, horizon melts
-  ~1400), and the default render distance covers the whole island so
-  the cull never pops; the frustum test does the real work.
-  `VKE_RENDER_DIST=<blocks>` adjusts it at runtime.
-* **VKE_BENCH=1** builds the whole world headlessly (no window, no GPU,
-  no uploads) and prints generation/meshing times, height/ocean/snow
-  statistics, the surface/cave vertex split and draw-load upper bounds —
-  the numbers above come from it.
+* **Fog-matched culling** — the distance fog now tracks the render
+  distance (1 - exp2(-c d^2) with c recomputed per frame: ~90% opacity
+  at the render distance), hiding the streaming frontier at every
+  setting. `VKE_RENDER_DIST=<chunks>` overrides the default render
+  distance at startup; the ESC menu changes it live. Cave streams keep
+  the short 256-block radius while the camera is underground.
+* **VKE_BENCH=1** builds a finite region of the world headlessly (no
+  window, no GPU, no uploads; `VKE_BENCH_R=<chunks>` sets the region
+  radius, default 32) and prints generation/meshing times,
+  height/ocean/snow statistics, the surface/cave vertex split and
+  draw-load upper bounds — the numbers above come from it.
 * Above ground the whole frame is ~1.5-2k frustum-culled draw calls and
-  ~10M vertices; it runs interactively even on lavapipe (the software
-  rasterizer) at ~15-30 fps on two cores. Chunk edits rebuild exactly
-  the owning chunk (the slot == chunk_index invariant the original
-  Python relied on) plus boundary neighbors, in ~1 ms.
+  ~10M vertices at render distance 12-16; it runs interactively even on
+  lavapipe (the software rasterizer). Chunk edits rebuild exactly the
+  owning chunk (resolved through the streamed grid) plus boundary
+  neighbors, in ~1 ms.
 
 ## Why a C shim?
 
@@ -170,24 +243,26 @@ with an error/warning callback.
 | `camera.py`              | `src/camera.mojo`               | Camera struct |
 | `player.py`              | `src/player.mojo`               | `class Player(Camera)` -> composition (Mojo has no inheritance) |
 | `frustum.py`             | `src/frustum.mojo`              | frustum culling (camera passed as vectors, no back-ref) |
-| `terrain_gen.py`         | `src/terrain_gen.mojo`          | island heightmap, caves, voxel ids, trees |
-| `textures.py`            | `src/textures.mojo`             | texture loads through the shim |
-| `shader_program.py`      | `src/shader_program.mojo`       | 4 programs -> 4 Vulkan pipelines + Globals UBO |
-| `scene.py`               | `src/scene.mojo`                | world + marker + water + clouds |
-| `world.py`               | `src/world.mojo`                | 800 chunks, flat voxel array |
-| `voxel_handler.py`       | `src/voxel_handler.mojo`        | DDA ray cast, add/remove voxel |
+| `terrain_gen.py`         | `src/terrain_gen.mojo`          | infinite continent/ocean terrain, caves, voxel ids, trees (per-column RNG) |
+| —                        | `src/worldgrid.mojo`            | streamed chunk-column pool + (cx,cz) hash grid + voxel lookups |
+| `textures.py`            | `src/textures.mojo`             | texture loads through the shim (incl. the menu font atlas) |
+| `shader_program.py`      | `src/shader_program.mojo`       | 4 programs -> 5 Vulkan pipelines (chunk/marker/water/clouds/ui) + Globals UBO |
+| `scene.py`               | `src/scene.mojo`                | world + marker + water + clouds + settings menu |
+| `world.py`               | `src/world.mojo`                | streamed infinite world: load/mesh/unload rings, edits, bench |
+| `voxel_handler.py`       | `src/voxel_handler.mojo`        | DDA ray cast over the streamed grid (edits applied in world.mojo) |
 | `meshes/base_mesh.py`    | `src/meshes/base_mesh.mojo`     | VBO/VAO -> Vulkan vertex buffer |
-| `meshes/chunk_mesh.py`   | `src/meshes/chunk_mesh.mojo`    | |
-| `meshes/chunk_mesh_builder.py` | `src/meshes/chunk_mesh_builder.mojo` | packed-uint32 meshing + AO (1:1) |
-| `meshes/cloud_mesh.py`   | `src/meshes/cloud_mesh.mojo`    | cloud merge-meshing; set -> bitmap |
+| `meshes/chunk_mesh_builder.py` | `src/meshes/chunk_mesh_builder.mojo` | packed-uint32 meshing + AO (neighborhood-based) |
+| `meshes/cloud_mesh.py`   | `src/meshes/cloud_mesh.mojo`    | cloud merge-meshing around a world cell center; set -> bitmap |
 | `meshes/cube_mesh.py`    | `src/meshes/cube_mesh.mojo`      | voxel marker cube |
 | `meshes/quad_mesh.py`    | `src/meshes/quad_mesh.mojo`      | water quad |
-| `world_objects/chunk.py` | `src/world_objects/chunk.mojo`  | Chunk + generate_terrain |
-| `world_objects/clouds.py`| `src/world_objects/clouds.mojo`  | |
+| `world_objects/chunk.py` | `src/world_objects/chunk.mojo`  | per-chunk render record (meshes, culling, draw) |
+| `world_objects/clouds.py`| `src/world_objects/clouds.mojo`  | cloud layer that follows the player |
 | `world_objects/voxel_marker.py` | `src/world_objects/voxel_marker.mojo` | |
-| `world_objects/water.py` | `src/world_objects/water.mojo`   | |
-| `shaders/*.vert/.frag`   | `shaders/*.vert/.frag`           | Vulkan GLSL 450 (see below) |
-| `assets/*.png`           | `assets/*.png`                   | copied from the original |
+| `world_objects/water.py` | `src/world_objects/water.mojo`   | water plane that follows the camera |
+| —                        | `src/ui.mojo`                   | ESC settings menu (slider, buttons, text) |
+| `shaders/*.vert/.frag`   | `shaders/*.vert/.frag`           | Vulkan GLSL 450 (incl. ui.vert/ui.frag) |
+| `assets/*.png`           | `assets/*.png`                   | copied from the original + `font_atlas.png` (menu font, generated) |
+| —                        | `scripts/make_font_atlas.py`     | regenerates the menu font atlas (PIL) |
 | —                        | `shim/`                          | C backend: `vk_shim.c`, `sdl_shim.c`, `vk_loader.c/h`, `shim.h`, vendored `stb_image.h` |
 
 ## OpenGL -> Vulkan translation map
@@ -628,9 +703,26 @@ installed by `./build.sh`).
 * `VKE_NO_CLOUDS=1` / `VKE_NO_WATER=1` / `VKE_NO_MARKER=1` — skip one
   scene subsystem (isolates which pipeline draws an artifact; also
   `vke_env_flag("VKE_...")` is the generic C-side gate).
-* `VKE_RENDER_DIST=<blocks>` — chunk render distance override (default
-  2000: the whole island; the cave streams always use the short 256-block
-  cave radius while the camera is underground).
+* `VKE_RENDER_DIST=<chunks>` — render distance override in CHUNKS
+  (2..32, default 12; also changeable live in the ESC settings menu).
+  The load radius is render distance + 2 chunks; cave streams keep the
+  short 256-block radius while the camera is underground.
+* `VKE_SEED=<int>` — world seed (default 16). Different seeds explore
+  different infinite worlds; the active seed is printed at startup.
+* `VKE_STREAM_TEST=1` — headless integration test of the streaming
+  world (no window/GPU): spawn loading, voxel lookups, regeneration
+  determinism, a 260-frame streaming walk with unload accounting, and
+  ray-cast edits; prints PASS/FAIL per check and exits nonzero on
+  failure.
+* `VKE_BENCH_R=<chunks>` — region radius for `VKE_BENCH=1` (default 32).
+* `VKE_AUTO_ESC=<frame>` / `VKE_AUTO_CLICK=<frame>` with
+  `VKE_AUTO_CLICK_X/Y` / `VKE_AUTO_LOOK=<frame>` with
+  `VKE_AUTO_LOOK_YAW/PITCH` — deterministic UI/camera hooks for scripted
+  visual tests (toggle the menu, inject one menu click, aim the camera
+  at a given frame; combine with `VKE_SNAP`).
+* `VKE_DEBUG_DRAW=1` — shim-side trace of every pipeline bind and mesh
+  draw (or skip reason); `VKE_UI_FIRST=1` — draw the settings menu
+  before the world instead of last (UI isolation aid).
 * `VKE_BENCH=1` — headless world-build benchmark (no window, no GPU):
   builds terrain + all chunk meshes and prints timings, world statistics
   and draw-load bounds, then exits.

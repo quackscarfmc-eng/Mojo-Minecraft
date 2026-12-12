@@ -8,8 +8,9 @@ const vec3 cloud_color = vec3(1);
 layout(set = 0, binding = 0, std140) uniform Globals {
     mat4 m_proj;
     mat4 m_view;
-    vec4 bg_color_center;   /* rgb + world center in w */
+    vec4 bg_color_center;   /* rgb (w unused) */
     vec4 params;
+    vec4 fog;
 } globals;
 
 void main() {

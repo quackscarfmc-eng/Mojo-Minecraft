@@ -24,6 +24,8 @@ static int   (*pSDL_PollEvent)(SDL_Event *);
 static const Uint8 *(*pSDL_GetKeyboardState)(int *);
 static Uint32 (*pSDL_GetRelativeMouseState)(int *, int *);
 static int   (*pSDL_SetRelativeMouseMode)(SDL_bool);
+static int   (*pSDL_GetMouseState)(int *, int *);
+static int   (*pSDL_ShowCursor)(int);
 static Uint64 (*pSDL_GetPerformanceCounter)(void);
 static Uint64 (*pSDL_GetPerformanceFrequency)(void);
 static Uint32 (*pSDL_Vulkan_GetInstanceExtensions)(SDL_Window *, Uint32 *, const char **);
@@ -73,6 +75,8 @@ int vke_sdl_init(int width, int height, const char *title)
     SDL_LOAD(SDL_GetKeyboardState);
     SDL_LOAD(SDL_GetRelativeMouseState);
     SDL_LOAD(SDL_SetRelativeMouseMode);
+    SDL_LOAD(SDL_GetMouseState);
+    SDL_LOAD(SDL_ShowCursor);
     SDL_LOAD(SDL_GetPerformanceCounter);
     SDL_LOAD(SDL_GetPerformanceFrequency);
     SDL_LOAD(SDL_Vulkan_GetInstanceExtensions);
@@ -201,7 +205,10 @@ int vke_poll_events(void)
             bits |= VKE_EVT_QUIT;
             break;
         case SDL_KEYDOWN:
-            if (e.key.keysym.sym == SDLK_ESCAPE)
+            /* ESC opens/closes the settings menu: only fire on genuine
+             * presses -- key autorepeat would toggle the menu every
+             * repeat frame while the key is held. */
+            if (e.key.keysym.sym == SDLK_ESCAPE && !e.key.repeat)
                 bits |= VKE_EVT_ESC;
             break;
         case SDL_MOUSEBUTTONDOWN:
@@ -315,6 +322,44 @@ void vke_mouse_rel_poll(void)
 
 int vke_mouse_rel_x(void) { return g_rel_x; }
 int vke_mouse_rel_y(void) { return g_rel_y; }
+
+/* ---- settings-menu mouse mode (ESC menu) ----
+ * In game the pointer is grabbed (relative mode, cursor hidden), like
+ * the original pygame setup. The menu needs a real pointer: relative
+ * mode off, cursor visible, and an absolute position + button state for
+ * hit tests and the render-distance slider. */
+
+void vke_set_ui_mode(int on)
+{
+    if (on) {
+        pSDL_SetRelativeMouseMode(SDL_FALSE);
+        if (pSDL_ShowCursor) pSDL_ShowCursor(SDL_ENABLE);
+    } else {
+        if (pSDL_ShowCursor) pSDL_ShowCursor(SDL_DISABLE);
+        pSDL_SetRelativeMouseMode(SDL_TRUE);
+    }
+}
+
+int vke_mouse_x(void)
+{
+    int x = 0, y = 0;
+    if (pSDL_GetMouseState) pSDL_GetMouseState(&x, &y);
+    return x;
+}
+
+int vke_mouse_y(void)
+{
+    int x = 0, y = 0;
+    if (pSDL_GetMouseState) pSDL_GetMouseState(&x, &y);
+    return y;
+}
+
+int vke_mouse_lheld(void)
+{
+    if (!pSDL_GetMouseState) return 0;
+    Uint32 st = pSDL_GetMouseState(NULL, NULL);
+    return (st & SDL_BUTTON_LMASK) ? 1 : 0;
+}
 
 void vke_time_poll(void)
 {

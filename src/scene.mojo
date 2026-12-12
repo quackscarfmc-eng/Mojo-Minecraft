@@ -3,14 +3,22 @@
 # ctx.disable(mgl.CULL_FACE) / ctx.enable(mgl.CULL_FACE) around the
 # clouds+water draws becomes binding pipelines that were created with
 # VKE_PIPE_CULL off (clouds, water) / on (chunks, marker).
+#
+# INFINITE-WORLD UPDATE: build() preloads the streamed world around the
+# spawn point (player.set_spawn ran before this), the water/cloud layers
+# follow the camera, and the ESC settings menu (ui.mojo) draws last with
+# its own no-depth pipeline. The cloud layer's world cell center starts
+# on the spawn column so clouds are overhead from frame one.
 
 from world import World
 from world_objects.voxel_marker import VoxelMarker
 from world_objects.water import Water
 from world_objects.clouds import Clouds
+from ui import UIState
 from camera import Camera
 from noise import NoiseState
 from shader_program import Pipelines
+from settings import CLOUD_SCALE
 from vk import vke_pipeline_bind, vke_env_flag
 
 struct Scene:
@@ -18,6 +26,7 @@ struct Scene:
     var voxel_marker: VoxelMarker
     var water: Water
     var clouds: Clouds
+    var ui: UIState
     var pipes: Pipelines
 
     def __init__(out self, pipes: Pipelines) raises:
@@ -28,22 +37,32 @@ struct Scene:
         self.voxel_marker = VoxelMarker()
         self.water = Water()
         self.clouds = Clouds()
+        self.ui = UIState()
 
-    def build(mut self, mut state: NoiseState) raises:
-        self.world.build_chunks(state)
+    def build(mut self, mut state: NoiseState, seed: Int, spawn_cx: Int,
+              spawn_cz: Int) raises:
+        # the streamed world generates with THIS state (perm tables + seed):
+        # find_spawn, the camera-underground test and every streamed column
+        # must all see the same noise field
+        self.world.gen_state = state
+        self.world.seed = seed
+        # synchronous first ring of the streamed world around the spawn
+        self.world.preload_area(spawn_cx, spawn_cz)
         self.voxel_marker.build()
         self.water.build()
-        self.clouds.build(state)
-        # upload=True: send every non-empty chunk mesh to the GPU (the
-        # VKE_BENCH path builds the same world without a GPU, see main.mojo)
-        self.world.build_chunk_mesh(True)
+        self.clouds.build(state, spawn_cx, spawn_cz)
+        self.ui.build(self.pipes.ui)
 
-    def update(mut self, cam: Camera) raises:
+    def update(mut self, cam: Camera, mut state: NoiseState) raises:
         self.world.update(cam)
         self.voxel_marker.update(self.world.voxel_handler)
-        self.clouds.update()
+        self.clouds.update(cam, state)
 
     def render(mut self, cam: Camera) raises:
+        # PROBE: ui first (debug only)
+        if self.ui.open and vke_env_flag("VKE_UI_FIRST"):
+            self.ui.render()
+
         # chunks rendering
         if not vke_env_flag("VKE_NO_CHUNK_DRAW"):
             vke_pipeline_bind(self.pipes.chunk)
@@ -55,7 +74,7 @@ struct Scene:
             self.clouds.render()
         vke_pipeline_bind(self.pipes.water)
         if not vke_env_flag("VKE_NO_WATER"):
-            self.water.render()
+            self.water.render(cam)
         # (ctx.enable(mgl.CULL_FACE) is implicit: the marker pipeline
         #  was created with culling enabled)
 
@@ -63,3 +82,7 @@ struct Scene:
         vke_pipeline_bind(self.pipes.voxel_marker)
         if not vke_env_flag("VKE_NO_MARKER"):
             self.voxel_marker.render(self.world.voxel_handler)
+
+        # settings menu (drawn last, no depth interaction)
+        if self.ui.open and not vke_env_flag("VKE_UI_FIRST"):
+            self.ui.render()

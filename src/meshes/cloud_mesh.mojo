@@ -1,5 +1,13 @@
 # meshes/cloud_mesh.mojo -- translated from meshes/cloud_mesh.py
 #
+# INFINITE-WORLD UPDATE: the cloud layer is built around an arbitrary
+# world noise-cell (center_cx, center_cz): cell (x, z) of the mesh maps
+# to world cell (center_cx + x, center_cz + z) and the cloud noise is
+# sampled at those WORLD coordinates, so the pattern is fixed in the
+# world -- rebuilding the layer elsewhere only moves the covered window,
+# never the clouds themselves. rebuild() replaces the GPU buffer in
+# place (vke_mesh_create on first build, vke_mesh_replace after).
+#
 # vbo_format '3u2' (3 x uint16 per vertex) is provided to the shader as
 # 3 x uint32 (VKE_VFMT_U32_3) -- see shaders/clouds.vert and README.
 # Python's `visited` set becomes a bitmap, z_count_list becomes List[Int].
@@ -8,43 +16,59 @@ from std.collections import List
 
 from meshes.base_mesh import BaseMesh
 from noise import NoiseState, noise2
-from settings import (
-    CHUNK_SIZE, CHUNK_AREA, WORLD_W, WORLD_D, WORLD_AREA, CLOUD_HEIGHT,
+from settings import CLOUD_GRID, CLOUD_HEIGHT
+from vk import (
+    vke_scratch_u32, vke_mesh_create, vke_mesh_replace, vke_malloc_u8,
+    vke_free,
 )
-from vk import vke_scratch_u32, vke_mesh_create, vke_malloc_u8
 
-# worst-case mesh size, as in the original: WORLD_AREA * CHUNK_AREA * 6 * 3
-comptime CLOUD_MESH_MAX_U32 = WORLD_AREA * CHUNK_AREA * 6 * 3
-comptime CLOUD_GRID_W = WORLD_W * CHUNK_SIZE
-comptime CLOUD_GRID_D = WORLD_D * CHUNK_SIZE
+# worst-case mesh size: CLOUD_GRID^2 cells * 6 verts * 3 u32
+comptime CLOUD_MESH_MAX_U32 = CLOUD_GRID * CLOUD_GRID * 6 * 3
+
 
 struct CloudMesh(ImplicitlyCopyable):
     var mesh: BaseMesh
+    var created: Bool
 
     def __init__(out self):
         self.mesh = BaseMesh()
+        self.created = False
 
-    def get_vertex_data(mut self, state: NoiseState) raises -> Int:
-        var cloud_data = vke_malloc_u8(WORLD_AREA * CHUNK_SIZE * CHUNK_SIZE)
-        self.gen_clouds(state, cloud_data)
-        var count = self.build_mesh(cloud_data)
+    def rebuild(mut self, mut state: NoiseState, center_cx: Int,
+                center_cz: Int) raises:
+        # whole-layer rebuild around a new world cell center
+        var cloud_data = vke_malloc_u8(CLOUD_GRID * CLOUD_GRID)
+        self.gen_clouds(state, cloud_data, center_cx, center_cz)
+
+        var mesh = vke_scratch_u32(CLOUD_MESH_MAX_U32 * 4)
+        var count = self.build_mesh(cloud_data, mesh)
+        vke_free(cloud_data)
+
         self.mesh.count = count
-        return count
+        if not self.created:
+            self.mesh.handle = vke_mesh_create(mesh, count * 3 * 4, count)
+            self.created = True
+        else:
+            vke_mesh_replace(self.mesh.handle, mesh, count * 3 * 4, count)
 
-    def gen_clouds(self, state: NoiseState,
-                   cloud_data: Pointer[UInt8, MutUntrackedOrigin]):
-        for x in range(WORLD_W * CHUNK_SIZE):
-            for z in range(WORLD_D * CHUNK_SIZE):
-                if noise2(state, 0.13 * Float64(x), 0.13 * Float64(z)) < 0.2:
+    def gen_clouds(self, mut state: NoiseState,
+                   cloud_data: Pointer[UInt8, MutUntrackedOrigin],
+                   center_cx: Int, center_cz: Int):
+        # noise sampled at WORLD cell coordinates -> pattern fixed in world
+        for x in range(CLOUD_GRID):
+            var wx = 0.13 * Float64(center_cx + x)
+            for z in range(CLOUD_GRID):
+                var wz = 0.13 * Float64(center_cz + z)
+                if noise2(state, wx, wz) < 0.2:
                     continue
-                cloud_data[unsafe_offset=x + WORLD_W * CHUNK_SIZE * z] = 1
+                cloud_data[unsafe_offset=x + CLOUD_GRID * z] = 1
 
     def build_mesh(self,
-                   cloud_data: Pointer[UInt8, MutUntrackedOrigin]) raises -> Int:
-        var mesh = vke_scratch_u32(CLOUD_MESH_MAX_U32 * 4)
+                   cloud_data: Pointer[UInt8, MutUntrackedOrigin],
+                   mesh: Pointer[UInt32, MutUntrackedOrigin]) raises -> Int:
         var index = 0
-        var width = CLOUD_GRID_W
-        var depth = CLOUD_GRID_D
+        var width = CLOUD_GRID
+        var depth = CLOUD_GRID
         var y = CLOUD_HEIGHT
         # visited bitmap replaces Python's `visited` set
         var visited = vke_malloc_u8(width * depth)
@@ -119,15 +143,8 @@ struct CloudMesh(ImplicitlyCopyable):
                     mesh[unsafe_offset=index + 2] = UInt32(vz)
                     index += 3
 
+        vke_free(visited)
         return index // 3
-
-    def create(mut self, state: NoiseState) raises:
-        var count = self.get_vertex_data(state)
-        self.mesh.count = count
-        # 3 uint32s (x, y, z) per vertex -- the upload must cover the
-        # whole vertex array, not just one uint32 per vertex
-        var data = vke_scratch_u32(count * 3 * 4)
-        self.mesh.handle = vke_mesh_create(data, count * 3 * 4, count)
 
     def render(self) raises:
         self.mesh.render()

@@ -1,53 +1,50 @@
-# terrain_gen.mojo -- extreme-scale world generation.
+# terrain_gen.mojo -- infinite procedural world generation.
 #
-# This is a ground-up redesign of the translated terrain_gen.py (the
-# original 1:1 port is preserved in git history). The world was stretched
-# from 960 x 96 x 960 to 1536 x 384 x 1536 blocks; the generator was
-# redesigned around three ideas:
+# INFINITE-WORLD REWRITE of the extreme-scale generator (the island
+# version is preserved in git history). Three changes drive it:
 #
-#  1. DRAMATIC RELIEF. The height function layers domain-warped
-#     continental noise, a mountain-mass mask, two ridged octaves
-#     (1 - |noise|, sharpened) and a river/valley carve, all gated by a
-#     radial island falloff. Result (seed 16): ~26% ocean, mean height
-#     ~46, ~9% of the world above y=120, ~4% above the 180 snow line,
-#     ridgelines up to ~372 -- roughly 4x the vertical relief of the
-#     original within a 2.6x wider, 4x taller volume.
+#  1. NO WORLD EDGE. The radial island falloff is replaced by a
+#     low-frequency continent/ocean mask: domain-warped continental noise
+#     smoothly blends the full mountainous relief into ocean floor, so
+#     walking forever crosses endless coastlines, continents, mountain
+#     ranges, rivers and caves. All height features are functions of
+#     world coordinates only.
 #
-#  2. COLUMN-MAJOR GENERATION. Terrain is generated one chunk COLUMN
-#     (32 x 32 x 384) at a time: the height pass and the cave-noise
-#     lattice are computed once and shared by all 12 vertical chunks,
-#     instead of once per chunk.
+#  2. PER-COLUMN DETERMINISM. The old generator consumed one global RNG
+#     stream in column order -- fine for a fixed world, wrong for one
+#     generated on demand. Every column now derives its own RNG seed from
+#     (SEED, cx, cz) (splitmix64), so biome dither and tree placement are
+#     identical no matter when or in what order a column is generated.
 #
-#  3. LATTICE CAVES. The original evaluated one noise3 per underground
-#     voxel (~1 call/voxel). Caves here are one squashed 3D opensimplex
-#     field sampled on a step-4 lattice and trilinearly interpolated per
-#     voxel: ~1/100 of the noise3 calls, visually indistinguishable
-#     caverns, with a per-cell early-out when all 8 lattice corners are
-#     below the carve threshold (solid fill, no interpolation at all).
-#     CAVE_STEP (4) divides CHUNK_SIZE (32), so a lattice cell never
-#     straddles a chunk boundary.
+#  3. COLUMN-MAJOR GENERATION (kept). Terrain is generated one chunk
+#     COLUMN (32 x 384 x 32) at a time into the column's own buffers: the
+#     height pass and the cave-noise lattice are computed once and shared
+#     by all 12 vertical chunks. Cave carving still uses the step-4
+#     lattice trilinear field (~1/100 of the per-voxel noise3 calls).
 #
-# The RNG stream (surface dither + tree placement) is consumed in
-# column-major (z, x) order: deterministic run-to-run, but not identical
-# to the original Python game (whose terrain this build replaces anyway).
+# Everything is budgeted and streamed from world.mojo; a column costs
+# roughly half a millisecond on a modern CPU.
 
 from std.math import sqrt, pow
 
 from noise import NoiseState, noise2, noise3, rand01
 from settings import (
-    CENTER_XZ, CHUNK_SIZE, CHUNK_AREA, CHUNK_VOL,
-    CHUNK_SHIFT, CHUNK_MASK, WORLD_H, WORLD_W, WORLD_AREA,
+    CHUNK_SIZE, CHUNK_AREA, CHUNK_VOL,
+    CHUNK_SHIFT, CHUNK_MASK, WORLD_H,
     SNOW, GRASS, DIRT, STONE, SAND, LEAVES, WOOD,
     SNOW_LVL, STONE_LVL, DIRT_LVL, GRASS_LVL,
     TREE_PROBABILITY, TREE_HEIGHT, TREE_H_HEIGHT, TREE_H_WIDTH,
+    WATER_LINE,
 )
+from worldgrid import COL_CHUNKS, ChunkColumn
 
 # ---- terrain shape (tuned against a Python opensimplex prototype) ----
 comptime WARP_FREQ: Float64 = 0.004     # domain-warp frequency
 comptime WARP_AMP: Float64 = 60.0       # domain-warp strength (blocks)
-comptime ISLAND_FACTOR: Float64 = 0.00155  # radial falloff: coast ~660 from center
-comptime ISLAND_FLOOR: Float64 = 0.0006
-comptime ISLAND_POWER: Float64 = 22.0
+comptime CONT_FREQ: Float64 = 0.00063   # continent/ocean mask (~1.6 km)
+comptime CONT_LOW: Float64 = 0.0        # smoothstep window ocean -> land
+comptime CONT_HIGH: Float64 = 0.16
+comptime OCEAN_FLOOR: Float64 = 3.0
 comptime BASE_H: Float64 = 46.0         # continental base height
 comptime BASE_AMP: Float64 = 34.0
 comptime HILLS_AMP: Float64 = 12.0
@@ -65,7 +62,6 @@ comptime RIVER_FREQ: Float64 = 0.0028
 comptime RIVER_WINDOW: Float64 = 0.17   # |noise| < window -> valley floor
 comptime RIVER_DEPTH: Float64 = 0.85
 comptime MAX_TERRAIN_H: Float64 = 372.0  # world is 384 tall; tree headroom
-comptime OCEAN_FLOOR: Float64 = 3.0
 
 # ---- cave system ----
 comptime CAVE_STEP = 4                            # lattice step (blocks)
@@ -77,6 +73,10 @@ comptime CAVE_FREQ_Y: Float64 = 0.085
 comptime CAVE_THRESH: Float64 = 0.22              # carve when field > thresh
 comptime CAVE_TOP_MARGIN = 8                      # solid crust under surface
 comptime CAVE_FLOOR = 4                           # solid floor above y=0
+
+# voxel bytes kept above the natural surface for trees + player building
+# (a fresh column stores (max_h + BUILD_HEADROOM) rounded up to chunks)
+comptime BUILD_HEADROOM = 16
 
 
 struct GenStats(ImplicitlyCopyable):
@@ -101,7 +101,25 @@ struct GenStats(ImplicitlyCopyable):
         self.carved_voxels = 0
 
 
+def splitmix64(x: UInt64) -> UInt64:
+    var z = x + UInt64(0x9E3779B97F4A7C15)
+    z = (z ^ (z >> 30)) * UInt64(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> 27)) * UInt64(0x94D049BB133111EB)
+    return z ^ (z >> 31)
+
+
+def column_rng(seed: Int, cx: Int, cz: Int) -> UInt64:
+    # deterministic per-column RNG seed (independent of generation order)
+    var sx = UInt64(cx & 0xFFFFFFFF)
+    var sz = UInt64(cz & 0xFFFFFFFF)
+    var s = UInt64(seed & 0xFFFFFFFFFFFFFFFF)
+    return splitmix64(s ^ splitmix64(sx * 0xC2B2AE3D27D4EB4F)
+                      ^ (splitmix64(sz * 0xD6E8FEB86659FD93) << 1))
+
+
 def get_height(state: NoiseState, x: Int, z: Int) -> Float64:
+    # surface height of any world column -- pure function of coordinates
+    # (safe to call at render time for the camera-underground test)
     var fx = Float64(x)
     var fz = Float64(z)
 
@@ -111,23 +129,22 @@ def get_height(state: NoiseState, x: Int, z: Int) -> Float64:
     var wx = fx + WARP_AMP * qx
     var wz = fz + WARP_AMP * qz
 
-    # ---- radial island mask (continent with an ocean rim) ----
-    var dx = fx - Float64(CENTER_XZ)
-    var dz = fz - Float64(CENTER_XZ)
-    var d = sqrt(dx * dx + dz * dz)
-    var island = 1.0 / (pow(ISLAND_FACTOR * d, ISLAND_POWER) + ISLAND_FLOOR)
-    island = min(island, 1.0)
+    # ---- continent/ocean mask: endless coastlines instead of an island ----
+    var cm = noise2(state, wx * CONT_FREQ + 711.0, wz * CONT_FREQ - 433.0)
+    var t = (cm - CONT_LOW) / (CONT_HIGH - CONT_LOW)
+    t = min(1.0, max(0.0, t))
+    var land = t * t * (3.0 - 2.0 * t)
 
     # ---- continental base + rolling hills + fine detail ----
     var base = BASE_H + BASE_AMP * noise2(state, wx * 0.0017, wz * 0.0017)
     var hills = HILLS_AMP * noise2(state, wx * 0.013, wz * 0.013)
     hills += DETAIL_AMP * noise2(state, fx * 0.045, fz * 0.045)
 
-    # ---- mountain-mass mask (smoothstep, ~1/3 of the island) ----
+    # ---- mountain-mass mask (smoothstep, ~1/3 of the land) ----
     var mm = noise2(state, wx * 0.0011 + 411.0, wz * 0.0011 - 317.0)
-    var t = (mm - MASK_LOW) / (MASK_HIGH - MASK_LOW)
-    t = min(1.0, max(0.0, t))
-    var m = t * t * (3.0 - 2.0 * t)
+    var tm = (mm - MASK_LOW) / (MASK_HIGH - MASK_LOW)
+    tm = min(1.0, max(0.0, tm))
+    var m = tm * tm * (3.0 - 2.0 * tm)
 
     # ---- ridged octaves: sharp alpine ridgelines ----
     var r1 = 1.0 - abs(noise2(state, wx * RIDGE1_FREQ, wz * RIDGE1_FREQ))
@@ -140,15 +157,39 @@ def get_height(state: NoiseState, x: Int, z: Int) -> Float64:
     var valley = max(0.0, RIVER_WINDOW - rv) / RIVER_WINDOW
     var carve = pow(valley, 1.6) * min(base + ridge * m, 150.0) * RIVER_DEPTH
 
-    var h = base + hills + MASSIF_BASE * m + ridge * m - carve
-    h = h * island + OCEAN_FLOOR * (1.0 - island)
-    h = max(h, OCEAN_FLOOR)
+    var relief = base + hills + MASSIF_BASE * m + ridge * m - carve
+    relief = max(relief, OCEAN_FLOOR)
+    var h = relief * land + OCEAN_FLOOR * (1.0 - land)
     return min(h, MAX_TERRAIN_H)
 
 
 def get_height_int(state: NoiseState, x: Int, z: Int) -> Int:
     # Python's int() truncates toward zero (heights are always >= 3 here)
     return Int(get_height(state, x, z))
+
+
+def find_spawn(state: NoiseState) -> Tuple[Float64, Float64]:
+    # spiral out from the origin in 8-block steps until a dry-land column
+    # shows up; returns the spawn (x + 0.5, z + 0.5) center-cell position
+    var best_x = 8
+    var best_z = 8
+    var found = False
+    for r in range(0, 2048, 8):
+        for dz in range(-r, r + 1, 8):
+            for dx in range(-r, r + 1, 8):
+                if max(abs(dx), abs(dz)) != r:
+                    continue    # ring cells only
+                var h = get_height(state, 8 + dx, 8 + dz)
+                if h > WATER_LINE + 3.0:
+                    best_x = 8 + dx
+                    best_z = 8 + dz
+                    found = True
+                    break
+            if found:
+                break
+        if found:
+            break
+    return (Float64(best_x) + 0.5, Float64(best_z) + 0.5)
 
 
 def get_index(x: Int, y: Int, z: Int) -> Int:
@@ -169,24 +210,22 @@ def band_surface_id(ry: Int) -> Int:
 
 
 def place_tree(mut state: NoiseState,
-               world_voxels: Pointer[UInt8, MutUntrackedOrigin],
-               col_base0: Int, vstride: Int,
+               voxels: Pointer[UInt8, MutUntrackedOrigin],
                x: Int, y: Int, z: Int):
     # one tree rooted at local (x, y, z) -- the grass voxel -- of the
-    # chunk column. Same canopy shape as the original place_tree, but
-    # writes go through world coordinates so the trunk/leaves correctly
-    # span the vertical chunk boundaries (the original could only write
-    # within one chunk and skipped trees near a chunk's top).
+    # chunk column. Writes go through world coordinates so the
+    # trunk/leaves correctly span the vertical chunk boundaries (the
+    # original could only write within one chunk and skipped trees near a
+    # chunk's top). The caller guarantees y + TREE_HEIGHT fits the
+    # column's stored height.
     if x - TREE_H_WIDTH < 0 or x + TREE_H_WIDTH >= CHUNK_SIZE:
         return
     if z - TREE_H_WIDTH < 0 or z + TREE_H_WIDTH >= CHUNK_SIZE:
         return
-    if y + TREE_HEIGHT + 1 >= WORLD_H * CHUNK_SIZE:
-        return
 
     # dirt under the trunk
-    world_voxels[
-        unsafe_offset=col_base0 + vstride * (y >> CHUNK_SHIFT)
+    voxels[
+        unsafe_offset=CHUNK_VOL * (y >> CHUNK_SHIFT)
         + x + (z << CHUNK_SHIFT) + (CHUNK_AREA * (y & CHUNK_MASK))
     ] = UInt8(DIRT)
 
@@ -203,8 +242,8 @@ def place_tree(mut state: NoiseState,
                     mm += 4
                 if mm != 0:
                     var ly = y + iy
-                    world_voxels[
-                        unsafe_offset=col_base0 + vstride * (ly >> CHUNK_SHIFT)
+                    voxels[
+                        unsafe_offset=CHUNK_VOL * (ly >> CHUNK_SHIFT)
                         + (x + ix + k) + ((z + iz + k) << CHUNK_SHIFT)
                         + (CHUNK_AREA * (ly & CHUNK_MASK))
                     ] = UInt8(LEAVES)
@@ -217,33 +256,39 @@ def place_tree(mut state: NoiseState,
     # tree trunk
     for iy in range(1, TREE_HEIGHT - 2):
         var ly = y + iy
-        world_voxels[
-            unsafe_offset=col_base0 + vstride * (ly >> CHUNK_SHIFT)
+        voxels[
+            unsafe_offset=CHUNK_VOL * (ly >> CHUNK_SHIFT)
             + x + (z << CHUNK_SHIFT) + (CHUNK_AREA * (ly & CHUNK_MASK))
         ] = UInt8(WOOD)
 
     # canopy top
     var ty = y + TREE_HEIGHT - 2
-    world_voxels[
-        unsafe_offset=col_base0 + vstride * (ty >> CHUNK_SHIFT)
+    voxels[
+        unsafe_offset=CHUNK_VOL * (ty >> CHUNK_SHIFT)
         + x + (z << CHUNK_SHIFT) + (CHUNK_AREA * (ty & CHUNK_MASK))
     ] = UInt8(LEAVES)
 
 
 def generate_column(mut state: NoiseState,
-                    world_voxels: Pointer[UInt8, MutUntrackedOrigin],
+                    mut col: ChunkColumn,
                     heights: Pointer[Int32, MutUntrackedOrigin],
                     lattice: Pointer[Float32, MutUntrackedOrigin],
-                    cx: Int, cz: Int,
+                    seed: Int,
                     mut stats: GenStats) -> Int:
-    # Generates the full chunk column (cx, *, cz): 32 x 32 surface columns
-    # from y=0 up to each column's surface, spread across the WORLD_H
-    # chunks of the column. Returns a bitmask (bit cy set) of the
-    # vertical chunks that received at least one solid voxel.
-    var wx0 = cx << CHUNK_SHIFT
-    var wz0 = cz << CHUNK_SHIFT
-    var col_base0 = (cx + WORLD_W * cz) * CHUNK_VOL
-    var vstride = WORLD_AREA * CHUNK_VOL     # chunk base delta per cy
+    # Generates the whole chunk column (cx, *, cz) held by `col`: 32x32
+    # surface columns from y=0 up to each column's surface, spread across
+    # the vertical chunks. Voxel bytes are stored only up to the column's
+    # local maximum (see stored_chunks); the rest of the 384-tall column
+    # reads as air. Returns a bitmask (bit cy set) of the vertical chunks
+    # that received at least one solid voxel, and leaves col.gen_mask /
+    # col.stored_chunks / col.meshed set for grid placement.
+    var wx0 = Int(col.cx) << CHUNK_SHIFT
+    var wz0 = Int(col.cz) << CHUNK_SHIFT
+    var voxels = col.voxels
+
+    # per-column deterministic RNG (biome dither + tree placement)
+    var col_state = state
+    col_state.rng = column_rng(seed, Int(col.cx), Int(col.cz))
 
     # ---------- phase A: heights (32 x 32) ----------
     var max_h = 0
@@ -264,6 +309,16 @@ def generate_column(mut state: NoiseState,
                 stats.height_max = h
             if h <= 5:
                 stats.ocean_cols += 1
+
+    # column stores everything up to the highest surface + build headroom
+    var stored = (max_h + BUILD_HEADROOM + CHUNK_SIZE - 1) >> CHUNK_SHIFT
+    if stored < CAVE_STEP + 2:
+        stored = CAVE_STEP + 2
+    if stored > COL_CHUNKS:
+        stored = COL_CHUNKS
+    col.stored_chunks = Int32(stored)
+    col.gen_mask = 0
+    col.meshed = False
 
     # ---------- phase B: cave lattice (9 x 9 x ly_top) ----------
     # Lattice point (lx, ly, lz) sits at local (lx*4, ly*4, lz*4) and is
@@ -309,7 +364,7 @@ def generate_column(mut state: NoiseState,
             hi += 1
 
             # dithered biome band for the top voxel
-            var rng = Int(7.0 * rand01(state))
+            var rng = Int(7.0 * rand01(col_state))
             var top_id = band_surface_id((surface - 1) - rng)
             if top_id == SNOW:
                 stats.snow_cols += 1
@@ -329,8 +384,8 @@ def generate_column(mut state: NoiseState,
                 # CAVE_STEP divides CHUNK_SIZE: a cell never crosses a
                 # chunk boundary, so one base serves the whole cell
                 var cy = y0 >> CHUNK_SHIFT
-                var wbase = col_base0 + vstride * cy
-                var vbase = wbase + x + wzrow + (CHUNK_AREA * (y0 & CHUNK_MASK))
+                var vbase = CHUNK_VOL * cy + x + wzrow \
+                    + (CHUNK_AREA * (y0 & CHUNK_MASK))
 
                 if y0 == 0 or y0 >= carve_top:
                     # solid fill, no cave check (floor / crust / above-cave)
@@ -339,7 +394,7 @@ def generate_column(mut state: NoiseState,
                         var id = STONE
                         if y == surface - 1:
                             id = top_id
-                        world_voxels[
+                        voxels[
                             unsafe_offset=vbase + CHUNK_AREA * (y - y0)
                         ] = UInt8(id)
                         stats.solid_voxels += 1
@@ -364,7 +419,7 @@ def generate_column(mut state: NoiseState,
                             var id = STONE
                             if y == surface - 1:
                                 id = top_id
-                            world_voxels[
+                            voxels[
                                 unsafe_offset=vbase + CHUNK_AREA * (y - y0)
                             ] = UInt8(id)
                             stats.solid_voxels += 1
@@ -390,7 +445,7 @@ def generate_column(mut state: NoiseState,
                             if id != 0:
                                 stats.solid_voxels += 1
                                 any_solid = True
-                            world_voxels[
+                            voxels[
                                 unsafe_offset=vbase + CHUNK_AREA * (y - y0)
                             ] = UInt8(id)
                         if any_solid:
@@ -398,12 +453,13 @@ def generate_column(mut state: NoiseState,
 
             # tree on the grass surface voxel
             if top_id == GRASS:
-                if rand01(state) < TREE_PROBABILITY:
-                    place_tree(state, world_voxels, col_base0, vstride,
-                               x, surface - 1, z)
-                    var cy0 = (surface - 1) >> CHUNK_SHIFT
-                    var cy1 = (surface + TREE_HEIGHT) >> CHUNK_SHIFT
-                    for c in range(cy0, cy1 + 1):
-                        nonempty_mask |= 1 << c
+                if rand01(col_state) < TREE_PROBABILITY:
+                    if surface - 1 + TREE_HEIGHT < stored * CHUNK_SIZE:
+                        place_tree(col_state, voxels, x, surface - 1, z)
+                        var cy0 = (surface - 1) >> CHUNK_SHIFT
+                        var cy1 = (surface + TREE_HEIGHT) >> CHUNK_SHIFT
+                        for c in range(cy0, cy1 + 1):
+                            nonempty_mask |= 1 << c
 
+    col.gen_mask = nonempty_mask
     return nonempty_mask

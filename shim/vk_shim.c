@@ -24,6 +24,7 @@
 #include <unistd.h>
 #include <signal.h>
 #include <time.h>
+#include <malloc.h>
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
@@ -31,7 +32,7 @@
 #define MAX_MESHES   65536
 #define MAX_PIPES    16
 #define MAX_TEXTURES 8
-#define GLOBALS_UBO_BYTES  160    /* mat4, mat4, vec4, vec4 (std140)  */
+#define GLOBALS_UBO_BYTES  176    /* mat4, mat4, vec4, vec4, vec4 (std140) */
 #define PUSH_RANGE_BYTES    80    /* mat4 m_model + vec4 misc          */
 
 typedef struct { int used; VkBuffer buf; VkDeviceMemory mem;
@@ -758,15 +759,16 @@ static int create_descriptor_objects(void)
      * matches the original's crisp texel look. */
     if (vkCreateSampler(dev, &sci, NULL, &sampler) != VK_SUCCESS) return -1;
 
-    /* set layout: b0 globals UBO, b1 tex array, b2/b3 2D textures */
-    VkDescriptorSetLayoutBinding bindings[4];
+    /* set layout: b0 globals UBO, b1 tex array, b2/b3/b4 2D textures
+     * (b4 = settings-menu font atlas) */
+    VkDescriptorSetLayoutBinding bindings[5];
     memset(bindings, 0, sizeof(bindings));
     bindings[0].binding = 0;
     bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
     bindings[0].descriptorCount = 1;
     bindings[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT |
                             VK_SHADER_STAGE_FRAGMENT_BIT;
-    for (int i = 1; i <= 3; i++) {
+    for (int i = 1; i <= 4; i++) {
         bindings[i].binding = (uint32_t)i;
         bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         bindings[i].descriptorCount = 1;
@@ -774,7 +776,7 @@ static int create_descriptor_objects(void)
     }
     VkDescriptorSetLayoutCreateInfo dci = {0};
     dci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    dci.bindingCount = 4;
+    dci.bindingCount = 5;
     dci.pBindings = bindings;
     if (vkCreateDescriptorSetLayout(dev, &dci, NULL, &ds_layout) != VK_SUCCESS)
         return -1;
@@ -802,7 +804,7 @@ static int create_descriptor_objects(void)
         return -1;
     memset(ubo_map, 0, GLOBALS_UBO_BYTES);
 
-    /* pool + set */
+    /* pool + set (4 combined image sampler bindings written once each) */
     VkDescriptorPoolSize sizes[2];
     memset(sizes, 0, sizeof(sizes));
     sizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
@@ -863,6 +865,12 @@ static void write_texture_descriptor(int binding, VkImageView view)
 
 int vke_init(int width, int height, const char *title)
 {
+    /* streamed worlds churn hundreds of KB per column (voxel buffers,
+     * record arrays): keep glibc from munmapping them on every free, so
+     * malloc reuse makes column load/unload cheap (one-line tuning, the
+     * arena below already does the same for mesh vertex data). */
+    mallopt(M_MMAP_THRESHOLD, 8 * 1024 * 1024);
+
     memset(g_meshes, 0, sizeof(g_meshes));
     memset(g_pipes, 0, sizeof(g_pipes));
     memset(g_textures, 0, sizeof(g_textures));
@@ -1043,6 +1051,13 @@ static void snap_write_file(int frame_no)
     fprintf(stderr, "[vke] wrote %s (%ux%u)\n", name,
             swap_extent.width, swap_extent.height);
     g_snap_pending = 0;
+}
+
+void vke_fb_size(int *w, int *h)
+{
+    /* actual swapchain extent (drives the settings-menu layout) */
+    if (w) *w = (int)swap_extent.width;
+    if (h) *h = (int)swap_extent.height;
 }
 
 /* ---- globals UBO staging -------------------------------------------
@@ -1323,6 +1338,20 @@ static void fill_vertex_input(int vfmt, VkPipelineVertexInputStateCreateInfo *vi
         attrs[0].format = VK_FORMAT_R32G32B32_UINT;
         attrs[0].offset = 0;
         *attr_count = 1;
+    } else if (vfmt == VKE_VFMT_UI) {
+        /* settings menu: pos2 + uv2 + rgba4 (32 bytes) */
+        bind->stride = 32;
+        attrs[0].format = VK_FORMAT_R32G32_SFLOAT;
+        attrs[0].offset = 0;
+        attrs[1].binding = 0;
+        attrs[1].location = 1;
+        attrs[1].format = VK_FORMAT_R32G32_SFLOAT;
+        attrs[1].offset = 8;
+        attrs[2].binding = 0;
+        attrs[2].location = 2;
+        attrs[2].format = VK_FORMAT_R32G32B32A32_SFLOAT;
+        attrs[2].offset = 16;
+        *attr_count = 3;
     } else {                                  /* "2f 3f" (half-f -> f32) */
         bind->stride = 20;
         attrs[0].location = 0;
@@ -1362,7 +1391,7 @@ int64_t vke_pipeline_create(const char *name, int vfmt, uint32_t flags)
     stages[1].pName = "main";
 
     VkVertexInputBindingDescription bind;
-    VkVertexInputAttributeDescription attrs[2];
+    VkVertexInputAttributeDescription attrs[3];   /* UI format uses 3 */
     uint32_t attr_count = 0;
     VkPipelineVertexInputStateCreateInfo vi;
     memset(&vi, 0, sizeof(vi));
@@ -1402,8 +1431,10 @@ int64_t vke_pipeline_create(const char *name, int vfmt, uint32_t flags)
 
     VkPipelineDepthStencilStateCreateInfo ds = {0};
     ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
-    ds.depthTestEnable = VK_TRUE;
-    ds.depthWriteEnable = VK_TRUE;
+    /* the settings-menu UI draws after everything else with no depth
+     * attachment interaction (VKE_PIPE_NO_DEPTH) */
+    ds.depthTestEnable = (flags & VKE_PIPE_NO_DEPTH) ? VK_FALSE : VK_TRUE;
+    ds.depthWriteEnable = ds.depthTestEnable;
     ds.depthCompareOp = VK_COMPARE_OP_LESS;
 
     VkPipelineColorBlendAttachmentState cba = {0};
@@ -1475,6 +1506,8 @@ void vke_pipeline_bind(int64_t handle)
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                       g_pipes[handle - 1].pipe);
     g_pipe_bound = 1;
+    if (getenv("VKE_DEBUG_DRAW"))
+        fprintf(stderr, "[vke] bind pipe %lld\n", (long long)handle);
 }
 
 /* ---- mesh vertex-memory arena --------------------------------------
@@ -1772,13 +1805,30 @@ void vke_mesh_draw(int64_t handle, uint32_t vertex_count)
 {
     /* skip draws with no pipeline bound (defensive: drivers differ in
      * whether an unbound vkCmdDraw is ignored or undefined behavior) */
-    if (!g_pass_open || !g_pipe_bound || handle <= 0 || handle > MAX_MESHES) return;
-    if (vertex_count == 0) return;
+    if (!g_pass_open || !g_pipe_bound || handle <= 0 || handle > MAX_MESHES) {
+        if (getenv("VKE_DEBUG_DRAW"))
+            fprintf(stderr, "[vke] draw skipped: pass=%d bound=%d handle=%lld\n",
+                    g_pass_open, g_pipe_bound, (long long)handle);
+        return;
+    }
+    if (vertex_count == 0) {
+        if (getenv("VKE_DEBUG_DRAW"))
+            fprintf(stderr, "[vke] draw skipped: 0 verts\n");
+        return;
+    }
     MeshSlot *m = &g_meshes[handle - 1];
-    if (!m->used) return;
+    if (!m->used) {
+        if (getenv("VKE_DEBUG_DRAW"))
+            fprintf(stderr, "[vke] draw skipped: unused slot %lld\n",
+                    (long long)handle);
+        return;
+    }
     VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &m->buf, &offset);
     vkCmdDraw(cmd, vertex_count, 1, 0, 0);
+    if (getenv("VKE_DEBUG_DRAW"))
+        fprintf(stderr, "[vke] draw %lld x%u\n", (long long)handle,
+                vertex_count);
 }
 
 void vke_mesh_free(int64_t handle)
@@ -1797,6 +1847,46 @@ void vke_mesh_free(int64_t handle)
     m->cap = 0;
     int idx = (int)(handle - 1);
     if (idx < g_mesh_next) g_mesh_next = idx;
+}
+
+void vke_mesh_replace_unsync(int64_t handle, const void *data, size_t bytes,
+                             uint32_t vertex_count)
+{
+    /* like vke_mesh_replace, but without the fence wait: used by the
+     * settings-menu mesh, which is rebuilt during command recording
+     * while the previous frame may still be executing. A concurrent
+     * write can only tear ONE presented menu frame (benign flicker),
+     * while waiting for the fence every rebuild would stutter dragging. */
+    (void)vertex_count;
+    if (handle <= 0 || handle > MAX_MESHES) return;
+    MeshSlot *m = &g_meshes[handle - 1];
+    if (!m->used) return;
+    if (bytes == 0) return;
+    if (bytes <= m->acap) {
+        memcpy(m->mapped, data, bytes);
+        return;
+    }
+    /* grow: this path must stay synchronous (fresh buffer underneath) */
+    vkWaitForFences(dev, 1, &frame_fence, VK_TRUE, UINT64_MAX);
+    VkBuffer old_buf = m->buf;
+    int old_blk = m->arena_block;
+    size_t old_off = m->arena_off, old_acap = m->acap;
+    VkDeviceMemory old_mem = m->mem;
+    int old_was_arena = (m->arena_block >= 0);
+    m->buf = VK_NULL_HANDLE;
+    m->mem = VK_NULL_HANDLE;
+    m->arena_block = -1;
+    if (mesh_alloc_buffer(m, bytes) != 0)
+        fatal("mesh realloc");
+    if (old_buf != VK_NULL_HANDLE)
+        vkDestroyBuffer(dev, old_buf, NULL);
+    if (old_was_arena)
+        arena_free_region(old_blk, old_off, old_acap);
+    else if (old_mem != VK_NULL_HANDLE) {
+        vkUnmapMemory(dev, old_mem);
+        vkFreeMemory(dev, old_mem, NULL);
+    }
+    memcpy(m->mapped, data, bytes);
 }
 
 /* ------------------------------------------------------------------ */

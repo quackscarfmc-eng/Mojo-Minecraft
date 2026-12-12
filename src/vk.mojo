@@ -19,10 +19,12 @@ comptime VKE_EVT_RCLICK = 8
 comptime VKE_VFMT_U32_1 = 0        # "1u4"      chunk packed vertex
 comptime VKE_VFMT_U32_3 = 1         # "3u2"->u32 cloud positions
 comptime VKE_VFMT_F32_2_F32_3 = 2  # "2f 3f"     marker / water
+comptime VKE_VFMT_UI = 3            # pos2+uv2+rgba4 settings menu
 
 # ---- pipeline raster flags ----
 comptime VKE_PIPE_CULL = 1
 comptime VKE_PIPE_BLEND = 2
+comptime VKE_PIPE_NO_DEPTH = 4
 
 # ---- lifecycle ----
 
@@ -60,6 +62,34 @@ def vke_mouse_rel() raises -> Tuple[Int, Int]:
     var dx = Int(external_call["vke_mouse_rel_x", c_int]())
     var dy = Int(external_call["vke_mouse_rel_y", c_int]())
     return (dx, dy)
+
+# ---- settings-menu mouse mode ----
+
+def vke_set_ui_mode(on: Int) raises:
+    # 1 = pointer free + cursor visible (settings menu open)
+    # 0 = pointer grabbed, relative motion (in game)
+    external_call["vke_set_ui_mode", NoneType](c_int(on))
+
+def vke_mouse_x() raises -> Int:
+    return Int(external_call["vke_mouse_x", c_int]())
+
+def vke_mouse_y() raises -> Int:
+    return Int(external_call["vke_mouse_y", c_int]())
+
+def vke_mouse_lheld() raises -> Bool:
+    return external_call["vke_mouse_lheld", c_int]() != 0
+
+def vke_fb_size() raises -> Tuple[Int, Int]:
+    # actual swapchain extent (two int* out-params through the FFI);
+    # dedicated mallocs -- the shared scratch would alias both pointers
+    var px = vke_malloc_i32(1)
+    var py = vke_malloc_i32(1)
+    external_call["vke_fb_size", NoneType](px, py)
+    var w = Int(px[unsafe_offset=0])
+    var h = Int(py[unsafe_offset=0])
+    external_call["vke_free", NoneType](px)
+    external_call["vke_free", NoneType](py)
+    return (w, h)
 
 # ---- timing ----
 
@@ -158,6 +188,22 @@ def vke_mesh_create_f32(data: Pointer[Float32, MutUntrackedOrigin],
 def vke_mesh_replace(handle: Int, data: Pointer[UInt32, MutUntrackedOrigin],
                     bytes: Int, vertex_count: Int) raises:
     external_call["vke_mesh_replace", NoneType](
+        handle, data, c_size_t(bytes), c_int(vertex_count)
+    )
+
+def vke_mesh_replace_unsync(handle: Int,
+                            data: Pointer[UInt32, MutUntrackedOrigin],
+                            bytes: Int, vertex_count: Int) raises:
+    # no fence wait: settings-menu rebuilds during command recording
+    external_call["vke_mesh_replace_unsync", NoneType](
+        handle, data, c_size_t(bytes), c_int(vertex_count)
+    )
+
+def vke_mesh_replace_f32_unsync(
+    handle: Int, data: Pointer[Float32, MutUntrackedOrigin],
+    bytes: Int, vertex_count: Int
+) raises:
+    external_call["vke_mesh_replace_unsync", NoneType](
         handle, data, c_size_t(bytes), c_int(vertex_count)
     )
 

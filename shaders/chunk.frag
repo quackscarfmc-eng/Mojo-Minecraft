@@ -10,8 +10,9 @@ const vec3 inv_gamma = 1 / gamma;
 layout(set = 0, binding = 0, std140) uniform Globals {
     mat4 m_proj;
     mat4 m_view;
-    vec4 bg_color_center;   /* rgb + world center in w */
+    vec4 bg_color_center;   /* rgb (w unused) */
     vec4 params;            /* water_line, water_area, cloud_scale, u_time */
+    vec4 fog;               /* x: chunk fog coef, y: water alpha coef */
 } globals;
 
 layout(set = 0, binding = 1) uniform sampler2DArray u_texture_array_0;
@@ -35,13 +36,13 @@ void main() {
     if (frag_world_pos.y < globals.params.x) tex_col *= vec3(0.0, 0.3, 1.0);
 
     //fog
-    // extreme-scale retune: the original constant (1e-5) saturated at
-    // ~1000 blocks -- tuned for a 960-wide world, it erased the giant
-    // ridgelines this generator builds 300-800 blocks out. 3e-6 keeps
-    // ~21% haze at 300, ~59% at 600 and melts the horizon (~96%) at 1400.
+    // the streamed world has no far world edge; the fog exists to hide
+    // the chunk-loading frontier, so the coefficient is recomputed from
+    // the render distance every frame (globals.fog.x, ~90% opacity at
+    // the render distance) and clamped in shader_program.update()
     float fog_dist = gl_FragCoord.z / gl_FragCoord.w;
     tex_col = mix(tex_col, globals.bg_color_center.rgb,
-                  (1.0 - exp2(-0.000003 * fog_dist * fog_dist)));
+                  (1.0 - exp2(-globals.fog.x * fog_dist * fog_dist)));
 
     tex_col = pow(tex_col, inv_gamma);
     fragColor = vec4(tex_col, 1.0);

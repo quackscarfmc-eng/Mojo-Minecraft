@@ -12,8 +12,9 @@ layout(location = 0) in uint packed_data;
 layout(set = 0, binding = 0, std140) uniform Globals {
     mat4 m_proj;
     mat4 m_view;
-    vec4 bg_color_center;   /* rgb + world center in w */
+    vec4 bg_color_center;   /* rgb (w unused) */
     vec4 params;            /* water_line, water_area, cloud_scale, u_time */
+    vec4 fog;
 } globals;
 
 layout(push_constant) uniform Push {

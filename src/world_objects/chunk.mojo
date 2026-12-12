@@ -1,99 +1,134 @@
-# world_objects/chunk.mojo -- one chunk of the world.
+# world_objects/chunk.mojo -- vertical chunk render record + helpers.
 #
-# EXTREME-SCALE UPDATE: build_voxels/generate_terrain moved to
-# terrain_gen.generate_column (terrain is generated a whole chunk COLUMN
-# at a time now; the per-chunk entry points are gone). build_mesh takes
-# an `upload` flag (False under VKE_BENCH: mesh data is built but not
-# sent to the GPU), and render() adds a render-distance cull on top of
-# the frustum test. set_uniform() no longer calls getenv() per chunk
-# per frame (the original read VKE_DEBUG_VOXEL through the FFI in every
-# chunk's draw call -- measurable with thousands of chunks in view).
+# INFINITE-WORLD UPDATE: a chunk no longer owns voxel data or a position
+# inside a fixed world grid. ChunkRec (see worldgrid.mojo) is plain data
+# living in a per-column array: a world-space center for culling, the
+# packed-vertex counts, and the two GPU vertex buffers (surface stream =
+# always drawn terrain skin; cave stream = sealed cavern interiors, drawn
+# only while the camera is underground).
+#
+# rec_build_mesh rebuilds one chunk's meshes from the column-stored
+# voxels via the padded-neighborhood mesher; rec_render is the per-frame
+# frustum + render-distance culled draw.
 
-from glm import Vec3, Mat4, IVec3, vec3, mat4_translate
+from glm import Vec3, Mat4, vec3, mat4_translate
 from frustum import frustum_is_on_frustum
 from camera import Camera
-from meshes.chunk_mesh import ChunkMesh
 from settings import CHUNK_SIZE, CHUNK_VOL
-from vk import vke_scratch_f32, vke_push_model
+from worldgrid import MeshNeighborhood, ChunkRec
+from meshes.chunk_mesh_builder import build_chunk_mesh
+from vk import (
+    vke_scratch_u32, vke_scratch_f32, vke_mesh_create, vke_mesh_replace,
+    vke_mesh_free, vke_push_model, vke_free_u32, vke_mesh_draw,
+)
 
 
-struct Chunk(ImplicitlyCopyable):
-    var position: IVec3
-    var m_model: Mat4
-    var center: Vec3
-    var mesh: ChunkMesh
-    var is_empty: Bool
-    var chunk_index: Int
+def rec_reset(mut rec: ChunkRec, cx: Int, cy: Int, cz: Int):
+    # fresh (unmeshed, empty) record for a new column
+    rec.center = vec3(
+        (Float32(cx) + 0.5) * Float32(CHUNK_SIZE),
+        (Float32(cy) + 0.5) * Float32(CHUNK_SIZE),
+        (Float32(cz) + 0.5) * Float32(CHUNK_SIZE),
+    )
+    rec.surf_handle = 0
+    rec.surf_count = 0
+    rec.cave_handle = 0
+    rec.cave_count = 0
+    rec.is_empty = True
 
-    def __init__(out self, position: IVec3, chunk_index: Int):
-        self.position = position
-        # glm.translate(glm.mat4(), glm.vec3(position) * CHUNK_SIZE)
+
+def _upload(mut rec: ChunkRec, surface: Bool,
+            data: Pointer[UInt32, MutUntrackedOrigin],
+            count: Int) raises:
+    # upload=True mesh path (VKE_BENCH passes upload=False and only
+    # records the counts)
+    if surface:
+        rec.surf_count = count
+        if count == 0:
+            return
+        if rec.surf_handle == 0:
+            rec.surf_handle = vke_mesh_create(data, count * 4, count)
+        else:
+            vke_mesh_replace(rec.surf_handle, data, count * 4, count)
+    else:
+        rec.cave_count = count
+        if count == 0:
+            return
+        if rec.cave_handle == 0:
+            rec.cave_handle = vke_mesh_create(data, count * 4, count)
+        else:
+            vke_mesh_replace(rec.cave_handle, data, count * 4, count)
+
+
+def rec_build_mesh(mut rec: ChunkRec, nh: MeshNeighborhood, cy: Int,
+                   upload: Bool) raises:
+    # mesh the chunk at neighborhood center, vertical index cy. The rec
+    # fields are updated through the value passed back by the caller
+    # (value-semantics: the caller stores `rec` back into the column).
+    var (s_count, c_count, cave_data) = build_chunk_mesh(nh, cy)
+    if upload:
+        var surface_data = vke_scratch_u32(s_count * 4)
+        _upload(rec, True, surface_data, s_count)
+        _upload(rec, False, cave_data, c_count)
+    else:
+        rec.surf_count = s_count
+        rec.cave_count = c_count
+    vke_free_u32(cave_data)
+    if rec.surf_count != 0 or rec.cave_count != 0:
+        rec.is_empty = False
+
+
+def rec_free_meshes(mut rec: ChunkRec) raises:
+    if rec.surf_handle != 0:
+        vke_mesh_free(rec.surf_handle)
+        rec.surf_handle = 0
+        rec.surf_count = 0
+    if rec.cave_handle != 0:
+        vke_mesh_free(rec.cave_handle)
+        rec.cave_handle = 0
+        rec.cave_count = 0
+    rec.is_empty = True
+
+
+def rec_render(rec: ChunkRec, cam: Camera, render_dist2: Float64,
+               cam_underground: Bool, cave_dist2: Float64,
+               cx: Int, cy: Int, cz: Int) raises:
+    if rec.is_empty:
+        return
+    if rec.surf_count == 0 and rec.cave_count == 0:
+        return
+    # render-distance cull (squared norm; cheapest test first).
+    # Cave-only chunks (empty surface mesh) are sealed under the
+    # terrain crust -- invisible while the camera is above ground, and
+    # even underground only worth drawing nearby: cave walls occlude
+    # everything past a few dozen blocks anyway.
+    var dx = Float64(rec.center[0] - cam.position[0])
+    var dy = Float64(rec.center[1] - cam.position[1])
+    var dz = Float64(rec.center[2] - cam.position[2])
+    var dist2 = dx * dx + dy * dy + dz * dz
+    var cave_only = rec.surf_count == 0
+    if cave_only:
+        if not cam_underground:
+            return
+        if dist2 > cave_dist2:
+            return
+    elif dist2 > render_dist2:
+        return
+    if frustum_is_on_frustum(
+        cam.frustum, cam.position, cam.forward, cam.up, cam.right,
+        rec.center
+    ):
+        # push model = translate(cx, cy, cz) * CHUNK_SIZE
         var t = vec3(
-            Float32(Int(position[0])) * Float32(CHUNK_SIZE),
-            Float32(Int(position[1])) * Float32(CHUNK_SIZE),
-            Float32(Int(position[2])) * Float32(CHUNK_SIZE),
+            Float32(cx) * Float32(CHUNK_SIZE),
+            Float32(cy) * Float32(CHUNK_SIZE),
+            Float32(cz) * Float32(CHUNK_SIZE),
         )
-        self.m_model = mat4_translate(t)
-        self.is_empty = True
-        self.chunk_index = chunk_index
-
-        # (glm.vec3(position) + 0.5) * CHUNK_SIZE
-        self.center = vec3(
-            (Float32(position[0]) + 0.5) * Float32(CHUNK_SIZE),
-            (Float32(position[1]) + 0.5) * Float32(CHUNK_SIZE),
-            (Float32(position[2]) + 0.5) * Float32(CHUNK_SIZE),
-        )
-        self.mesh = ChunkMesh()
-
-    def get_model_matrix(self) -> Mat4:
-        return mat4_translate(vec3(
-            Float32(Int(self.position[0])) * Float32(CHUNK_SIZE),
-            Float32(Int(self.position[1])) * Float32(CHUNK_SIZE),
-            Float32(Int(self.position[2])) * Float32(CHUNK_SIZE),
-        ))
-
-    def set_uniform(self) raises:
-        # program['m_model'].write(...) -> push constant
+        var m = mat4_translate(t)
         var buf = vke_scratch_f32(64)
         for i in range(16):
-            buf[unsafe_offset=i] = self.m_model[i]
+            buf[unsafe_offset=i] = m[i]
         vke_push_model(buf)
-
-    def build_mesh(mut self, world_voxels: Pointer[UInt8, MutUntrackedOrigin],
-                   heightmap: Pointer[Int32, MutUntrackedOrigin],
-                   upload: Bool) raises:
-        self.mesh.rebuild(world_voxels, heightmap, self.chunk_index,
-                          Int(self.position[0]), Int(self.position[1]),
-                          Int(self.position[2]), upload)
-
-    def render(self, cam: Camera, render_dist2: Float64,
-               cam_underground: Bool, cave_dist2: Float64) raises:
-        if self.is_empty:
-            return
-        if self.mesh.surface.count == 0 and self.mesh.cave.count == 0:
-            return
-        # render-distance cull (squared norm; cheapest test first).
-        # Cave-only chunks (empty surface mesh) are sealed under the
-        # terrain crust -- invisible while the camera is above ground, and
-        # even underground only worth drawing nearby: cave walls occlude
-        # everything past a few dozen blocks anyway.
-        var dx = Float64(self.center[0] - cam.position[0])
-        var dy = Float64(self.center[1] - cam.position[1])
-        var dz = Float64(self.center[2] - cam.position[2])
-        var dist2 = dx * dx + dy * dy + dz * dz
-        var cave_only = self.mesh.surface.count == 0
-        if cave_only:
-            if not cam_underground:
-                return
-            if dist2 > cave_dist2:
-                return
-        elif dist2 > render_dist2:
-            return
-        if frustum_is_on_frustum(
-            cam.frustum, cam.position, cam.forward, cam.up, cam.right,
-            self.center
-        ):
-            self.set_uniform()
-            self.mesh.surface.render()
-            if cam_underground and self.mesh.cave.count > 0:
-                self.mesh.cave.render()
+        vke_mesh_draw(rec.surf_handle, rec.surf_count)
+        if cam_underground and rec.cave_count > 0:
+            vke_mesh_draw(rec.cave_handle, rec.cave_count)

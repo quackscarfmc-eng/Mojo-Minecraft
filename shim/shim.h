@@ -16,7 +16,7 @@
 
 /* ---- event bits returned by vke_poll_events() ---- */
 #define VKE_EVT_QUIT    0x01   /* window close / SDL_QUIT        */
-#define VKE_EVT_ESC     0x02   /* ESC key down                   */
+#define VKE_EVT_ESC     0x02   /* ESC key down (no autorepeat)   */
 #define VKE_EVT_LCLICK  0x04   /* left  mouse button down        */
 #define VKE_EVT_RCLICK  0x08   /* right mouse button down        */
 
@@ -27,10 +27,13 @@
 #define VKE_VFMT_U32_3        1
 /* "2f 3f"    -> 2 x float32 + 3 x float32 (marker/water) */
 #define VKE_VFMT_F32_2_F32_3  2
+/* ui         -> pos2 + uv2 + rgba4 (settings menu)       */
+#define VKE_VFMT_UI           3
 
 /* ---- pipeline raster flags ---- */
 #define VKE_PIPE_CULL   0x01   /* enable back-face culling      */
 #define VKE_PIPE_BLEND  0x02   /* enable alpha blending         */
+#define VKE_PIPE_NO_DEPTH 0x04 /* disable depth test/write (UI) */
 
 #ifdef __cplusplus
 extern "C" {
@@ -49,6 +52,14 @@ int   vke_key_down(int scancode);
 void  vke_mouse_rel_poll(void);
 int   vke_mouse_rel_x(void);
 int   vke_mouse_rel_y(void);
+
+/* ---- settings-menu mouse mode (ESC toggles) ----
+ * on = 1: pointer free + cursor visible (absolute position for hit tests)
+ * on = 0: pointer grabbed, relative motion, cursor hidden (in game)     */
+void  vke_set_ui_mode(int on);
+int   vke_mouse_x(void);
+int   vke_mouse_y(void);
+int   vke_mouse_lheld(void);   /* left button currently held */
 
 /* ---- debug gates (headless testing) ---- */
 int   vke_trace_enabled(void);
@@ -74,9 +85,10 @@ float    *vke_scratch_f32(size_t bytes);
 int64_t vke_pipeline_create(const char *name, int vfmt, uint32_t flags);
 void    vke_pipeline_bind(int64_t pipe);
 
-/* ---- uniform state ---- */
-/* Globals UBO: mat4 m_proj; mat4 m_view; vec4 bg_color_center;
- *              vec4 params(water_line, water_area, cloud_scale, u_time); */
+/* ---- uniforms ---- */
+/* Globals UBO (176 bytes, std140): mat4 m_proj; mat4 m_view;
+ *              vec4 bg_color_center; vec4 params(water_line, water_area,
+ *              cloud_scale, u_time); vec4 fog(chunk, water, 0, 0); */
 void vke_globals_write(const float *data, size_t bytes);
 
 /* push constants: mat4 m_model + vec4 misc(mode_id, ..) */
@@ -87,12 +99,18 @@ void vke_push_misc(float x, float y, float z, float w);
 int64_t vke_mesh_create(const void *data, size_t bytes, uint32_t vertex_count);
 void    vke_mesh_replace(int64_t mesh, const void *data, size_t bytes,
                           uint32_t vertex_count);
+void    vke_mesh_replace_unsync(int64_t mesh, const void *data,
+                                 size_t bytes, uint32_t vertex_count);
 void    vke_mesh_draw(int64_t mesh, uint32_t vertex_count);
 void    vke_mesh_free(int64_t mesh);
+
+/* actual swapchain extent (drives the settings-menu layout) */
+void    vke_fb_size(int *w, int *h);
 
 /* ---- textures (replaces pygame.image + moderngl texture) ----
  * binding: 1 = texture array (tex_array_0.png)
  *          2 = 2D (frame.png)   3 = 2D (water.png)
+ *          4 = 2D (font_atlas.png, settings menu)
  * Both functions replicate the original's horizontal flip of the image
  * before upload. The array loader stacks the PNG's rows into layers
  * (3 tiles per layer, exactly like the original's texture_array sizing).

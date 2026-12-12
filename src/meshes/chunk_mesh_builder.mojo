@@ -1,31 +1,26 @@
 # meshes/chunk_mesh_builder.mojo -- padded-neighborhood chunk mesher.
 #
-# EXTREME-SCALE REWRITE of the 1:1 port (original preserved in git
-# history). The ported builder resolved EVERY neighbor lookup through
-# is_void(): a chunk-index division, three Python-semantics modulo ops
-# and a world-array indirection per call -- 6 calls per voxel for face
-# culling plus 8 more per visible face for ambient occlusion. With 27,648
-# chunks / ~100M solid voxels that division+modulo traffic dominates the
-# whole world build.
+# INFINITE-WORLD ADAPTATION of the extreme-scale mesher (design unchanged,
+# see git history for the full notes): the flat world array addressed by a
+# chunk_index formula is gone. build_chunk_mesh now receives a
+# MeshNeighborhood -- the 3x3 column pointers around the meshed chunk,
+# resolved once per build by worldgrid.grid_fill_neighborhood:
 #
-# This version:
-#   1. copies the 32^3 chunk plus its 1-voxel border into a local padded
-#      u8 array (34^3) ONCE per mesh build. Border cells are resolved
-#      through power-of-two shifts/masks only (CHUNK_SIZE == 32 makes
-#      // and % free); out-of-world cells read as solid (255), matching
-#      the original is_void() == 0 semantics at world borders;
-#   2. does all 6 neighbor checks + 8-tap AO as single flat loads into
-#      that array (offsets +-1, +-PAD, +-PAD_AREA) -- no division, no
-#      modulo, no cross-chunk math, L1-resident working set;
-#   3. emits the exact same packed vertex stream as the original
-#      (x:6 y:6 z:6 voxel_id:8 face_id:3 ao_id:2 flip_id:1, same face
-#      vertex order and flip logic), so shaders/draws are unchanged.
+#   * the chunk's own voxels are neighborhood center (index 4);
+#   * border cells resolve through the 8 side/corner columns;
+#   * a missing neighbor (should not happen: meshing waits for the full
+#     8-neighborhood) reads as solid OUT_OF_WORLD, so no faces are drawn;
+#   * air above a column's stored height reads as empty; below y = 0 and
+#     missing columns read as solid (no pointless border faces).
+#
+# The surface/cave face split (heightmap _is_sky test) is kept, reading
+# the CENTER column's 32x32 natural-height array.
 
 from settings import (
-    CHUNK_SIZE, CHUNK_AREA, CHUNK_VOL, WORLD_W, WORLD_H, WORLD_D,
-    WORLD_AREA, CHUNK_SHIFT, CHUNK_MASK, WORLD_BX, WORLD_BZ,
+    CHUNK_SIZE, CHUNK_AREA, CHUNK_VOL, CHUNK_SHIFT, CHUNK_MASK, WORLD_H,
 )
 from terrain_gen import CAVE_TOP_MARGIN
+from worldgrid import MeshNeighborhood
 from vk import vke_scratch_u32, vke_malloc_u32, vke_free_u32, vke_malloc_u8, vke_free
 
 # worst-case vertex words per chunk (like the original's
@@ -37,8 +32,8 @@ comptime MAX_CHUNK_VERTEX_BYTES = MAX_CHUNK_VERTEX_U32 * 4
 comptime PAD = CHUNK_SIZE + 2
 comptime PAD_AREA = PAD * PAD
 comptime PAD_VOL = PAD * PAD * PAD
-# marker for cells outside the world: solid (is_void returned 0 there,
-# so the original drew no faces against the world border)
+# marker for cells outside the loaded world: solid (the original drew no
+# faces against the world border; missing neighbors behave the same way)
 comptime OUT_OF_WORLD = 255
 
 
@@ -77,46 +72,32 @@ def pack_data(x: Int, y: Int, z: Int, voxel_id: Int, face_id: Int,
     )
 
 
-def get_chunk_index(world_voxel_pos_x: Int, world_voxel_pos_y: Int,
-                   world_voxel_pos_z: Int) -> Int:
-    # still used by the voxel handler (ray cast / edit rebuilds)
-    var cx = world_voxel_pos_x >> CHUNK_SHIFT
-    var cy = world_voxel_pos_y >> CHUNK_SHIFT
-    var cz = world_voxel_pos_z >> CHUNK_SHIFT
-    if not ((0 <= cx and cx < WORLD_W) and (0 <= cy and cy < WORLD_H)
-            and (0 <= cz and cz < WORLD_D)):
-        return -1
-
-    return cx + WORLD_W * cz + WORLD_AREA * cy
-
-
-def fetch_world_voxel(world_voxels: Pointer[UInt8, MutUntrackedOrigin],
-                      wx: Int, wy: Int, wz: Int) -> UInt8:
-    # border-cell lookup: world coords -> voxel id (255 outside the world)
-    if wx < 0 or wy < 0 or wz < 0:
+def fetch_world_voxel(nh: MeshNeighborhood, wx: Int, wy: Int, wz: Int) -> UInt8:
+    # border-cell lookup: world coords -> voxel id.
+    #   below the world floor / missing neighbor  -> OUT_OF_WORLD (solid)
+    #   above the world ceiling                   -> 0 (open sky)
+    #   above a column's stored height            -> 0 (implicit air)
+    if wy < 0:
         return UInt8(OUT_OF_WORLD)
-    if wx >= (WORLD_W << CHUNK_SHIFT) or wy >= (WORLD_H << CHUNK_SHIFT):
+    if wy >= WORLD_H << CHUNK_SHIFT:
+        return UInt8(0)
+    var ix = (wx >> CHUNK_SHIFT) - Int(nh.cx0) + 1
+    var iz = (wz >> CHUNK_SHIFT) - Int(nh.cz0) + 1
+    if ix < 0 or ix > 2 or iz < 0 or iz > 2:
         return UInt8(OUT_OF_WORLD)
-    if wz >= (WORLD_D << CHUNK_SHIFT):
-        return UInt8(OUT_OF_WORLD)
-    var ci = (wx >> CHUNK_SHIFT) + WORLD_W * (wz >> CHUNK_SHIFT) \
-        + WORLD_AREA * (wy >> CHUNK_SHIFT)
-    return world_voxels[
-        unsafe_offset=ci * CHUNK_VOL
+    var i = ix + 3 * iz
+    var stored = Int(nh.stored[unsafe_offset=i])
+    if stored < 0:
+        return UInt8(OUT_OF_WORLD)    # neighbor not loaded
+    var cy = wy >> CHUNK_SHIFT
+    if cy >= stored:
+        return UInt8(0)
+    var vp = nh.ptrs[unsafe_offset=i]
+    return vp[
+        unsafe_offset=cy * CHUNK_VOL
         + (wx & CHUNK_MASK) + CHUNK_SIZE * (wz & CHUNK_MASK)
         + CHUNK_AREA * (wy & CHUNK_MASK)
     ]
-
-
-def is_void(world_voxels: Pointer[UInt8, MutUntrackedOrigin],
-           local_x: Int, local_y: Int, local_z: Int,
-           wx: Int, wy: Int, wz: Int) -> Int:
-    # kept for reference parity with the original port (unused by the
-    # mesher; 1 = air, 0 = solid / out-of-world)
-    var v = Int(fetch_world_voxel(world_voxels, wx, wy, wz))
-    if v != 0:
-        return 0
-    return 1
 
 
 def add_data6(vertex_data: Pointer[UInt32, MutUntrackedOrigin], index: Int,
@@ -138,8 +119,7 @@ def ao_tap(pad: Pointer[UInt8, MutUntrackedOrigin], i: Int) -> Int:
     return 0
 
 
-def _is_sky(heightmap: Pointer[Int32, MutUntrackedOrigin],
-            ax: Int, ay: Int, az: Int) -> Bool:
+def _is_sky(nh: MeshNeighborhood, ax: Int, ay: Int, az: Int) -> Bool:
     # face classification: the face's air cell is sky-connected when it
     # sits at/above the carve ceiling (height - crust) of its own column.
     # Naturally the crust is solid, so no natural face is affected; the
@@ -147,15 +127,23 @@ def _is_sky(heightmap: Pointer[Int32, MutUntrackedOrigin],
     # must stay visible while the camera is above ground (the render-side
     # camera-underground test uses the same carve-ceiling depth). Only
     # called for faces that actually emit (air cells inside the world),
-    # so the heightmap index is always in bounds.
-    return ay >= Int(heightmap[unsafe_offset=az * WORLD_BX + ax]) - CAVE_TOP_MARGIN
+    # so the local coordinates are always within the center column.
+    var lx = ax - (Int(nh.cx0) << CHUNK_SHIFT)
+    var lz = az - (Int(nh.cz0) << CHUNK_SHIFT)
+    if lx < 0:
+        lx = 0
+    elif lx > CHUNK_MASK:
+        lx = CHUNK_MASK
+    if lz < 0:
+        lz = 0
+    elif lz > CHUNK_MASK:
+        lz = CHUNK_MASK
+    var h = Int(nh.heights[unsafe_offset=lz * CHUNK_SIZE + lx])
+    return ay >= h - CAVE_TOP_MARGIN
 
 
-def build_chunk_mesh(world_voxels: Pointer[UInt8, MutUntrackedOrigin],
-                    heightmap: Pointer[Int32, MutUntrackedOrigin],
-                    chunk_index: Int, chunk_pos_x: Int, chunk_pos_y: Int,
-                    chunk_pos_z: Int) raises
-                    -> Tuple[Int, Int, Pointer[UInt32, MutUntrackedOrigin]]:
+def build_chunk_mesh(nh: MeshNeighborhood, cy: Int) raises \
+        -> Tuple[Int, Int, Pointer[UInt32, MutUntrackedOrigin]]:
     # Two vertex streams per chunk:
     #   * SURFACE -- faces whose air cell lies at/above the heightmap
     #     (terrain skin, cliffs, tree canopies, ocean floor): always drawn.
@@ -172,10 +160,14 @@ def build_chunk_mesh(world_voxels: Pointer[UInt8, MutUntrackedOrigin],
     var cave_data = vke_malloc_u32(MAX_CHUNK_VERTEX_U32)
     var pad = vke_malloc_u8(PAD_VOL)
 
-    var base = chunk_index * CHUNK_VOL
-    var wx0 = chunk_pos_x << CHUNK_SHIFT
-    var wy0 = chunk_pos_y << CHUNK_SHIFT
-    var wz0 = chunk_pos_z << CHUNK_SHIFT
+    var cx0 = Int(nh.cx0)
+    var cz0 = Int(nh.cz0)
+    var wx0 = cx0 << CHUNK_SHIFT
+    var wy0 = cy << CHUNK_SHIFT
+    var wz0 = cz0 << CHUNK_SHIFT
+    # this chunk's voxel bytes = neighborhood center, offset by cy
+    var center_ptr = nh.ptrs[unsafe_offset=4]
+    var base = cy * CHUNK_VOL
 
     # ---- 1. padded neighborhood fill --------------------------------
     # interior: x-contiguous rows (local x is the fastest world axis)
@@ -186,7 +178,7 @@ def build_chunk_mesh(world_voxels: Pointer[UInt8, MutUntrackedOrigin],
             var wrow = wrow0 + CHUNK_SIZE * z
             var prow = prow0 + PAD * z
             for x in range(CHUNK_SIZE):
-                pad[unsafe_offset=prow + x] = world_voxels[
+                pad[unsafe_offset=prow + x] = center_ptr[
                     unsafe_offset=wrow + x
                 ]
 
@@ -196,24 +188,24 @@ def build_chunk_mesh(world_voxels: Pointer[UInt8, MutUntrackedOrigin],
         for b in range(-1, CHUNK_SIZE + 1):
             # px = -1 and px = CHUNK_SIZE planes
             pad[unsafe_offset=0 + PAD * (b + 1) + PAD_AREA * (a + 1)] = \
-                fetch_world_voxel(world_voxels, wx0 - 1, wy0 + a, wz0 + b)
+                fetch_world_voxel(nh, wx0 - 1, wy0 + a, wz0 + b)
             pad[unsafe_offset=(CHUNK_SIZE + 1) + PAD * (b + 1)
                 + PAD_AREA * (a + 1)] = \
-                fetch_world_voxel(world_voxels, wx0 + CHUNK_SIZE, wy0 + a,
+                fetch_world_voxel(nh, wx0 + CHUNK_SIZE, wy0 + a,
                                   wz0 + b)
             # py = -1 and py = CHUNK_SIZE planes
             pad[unsafe_offset=(a + 1) + PAD * (b + 1) + 0] = \
-                fetch_world_voxel(world_voxels, wx0 + a, wy0 - 1, wz0 + b)
+                fetch_world_voxel(nh, wx0 + a, wy0 - 1, wz0 + b)
             pad[unsafe_offset=(a + 1) + PAD * (b + 1)
                 + PAD_AREA * (CHUNK_SIZE + 1)] = \
-                fetch_world_voxel(world_voxels, wx0 + a,
+                fetch_world_voxel(nh, wx0 + a,
                                   wy0 + CHUNK_SIZE, wz0 + b)
             # pz = -1 and pz = CHUNK_SIZE planes
             pad[unsafe_offset=(a + 1) + PAD * 0 + PAD_AREA * (b + 1)] = \
-                fetch_world_voxel(world_voxels, wx0 + a, wy0 + b, wz0 - 1)
+                fetch_world_voxel(nh, wx0 + a, wy0 + b, wz0 - 1)
             pad[unsafe_offset=(a + 1) + PAD * (CHUNK_SIZE + 1)
                 + PAD_AREA * (b + 1)] = \
-                fetch_world_voxel(world_voxels, wx0 + a, wy0 + b,
+                fetch_world_voxel(nh, wx0 + a, wy0 + b,
                                   wz0 + CHUNK_SIZE)
 
     # ---- 2. face culling + AO + emit --------------------------------
@@ -255,7 +247,7 @@ def build_chunk_mesh(world_voxels: Pointer[UInt8, MutUntrackedOrigin],
                     var v2 = pack_data(x + 1, y + 1, z + 1, voxel_id, 0, ao2, flip_id)
                     var v3 = pack_data(x, y + 1, z + 1, voxel_id, 0, ao3, flip_id)
 
-                    if _is_sky(heightmap, wx0 + x, wy0 + y + 1, wz0 + z):
+                    if _is_sky(nh, wx0 + x, wy0 + y + 1, wz0 + z):
                         if flip_id:
                             index = add_data6(vertex_data, index, v1, v0, v3, v1, v3, v2)
                         else:
@@ -290,7 +282,7 @@ def build_chunk_mesh(world_voxels: Pointer[UInt8, MutUntrackedOrigin],
                     var v2 = pack_data(x + 1, y, z + 1, voxel_id, 1, ao2, flip_id)
                     var v3 = pack_data(x, y, z + 1, voxel_id, 1, ao3, flip_id)
 
-                    if _is_sky(heightmap, wx0 + x, wy0 + y - 1, wz0 + z):
+                    if _is_sky(nh, wx0 + x, wy0 + y - 1, wz0 + z):
                         if flip_id:
                             index = add_data6(vertex_data, index, v1, v3, v0, v1, v2, v3)
                         else:
@@ -325,7 +317,7 @@ def build_chunk_mesh(world_voxels: Pointer[UInt8, MutUntrackedOrigin],
                     var v2 = pack_data(x + 1, y + 1, z + 1, voxel_id, 2, ao2, flip_id)
                     var v3 = pack_data(x + 1, y, z + 1, voxel_id, 2, ao3, flip_id)
 
-                    if _is_sky(heightmap, wx0 + x + 1, wy0 + y, wz0 + z):
+                    if _is_sky(nh, wx0 + x + 1, wy0 + y, wz0 + z):
                         if flip_id:
                             index = add_data6(vertex_data, index, v3, v0, v1, v3, v1, v2)
                         else:
@@ -360,7 +352,7 @@ def build_chunk_mesh(world_voxels: Pointer[UInt8, MutUntrackedOrigin],
                     var v2 = pack_data(x, y + 1, z + 1, voxel_id, 3, ao2, flip_id)
                     var v3 = pack_data(x, y, z + 1, voxel_id, 3, ao3, flip_id)
 
-                    if _is_sky(heightmap, wx0 + x - 1, wy0 + y, wz0 + z):
+                    if _is_sky(nh, wx0 + x - 1, wy0 + y, wz0 + z):
                         if flip_id:
                             index = add_data6(vertex_data, index, v3, v1, v0, v3, v2, v1)
                         else:
@@ -395,7 +387,7 @@ def build_chunk_mesh(world_voxels: Pointer[UInt8, MutUntrackedOrigin],
                     var v2 = pack_data(x + 1, y + 1, z, voxel_id, 4, ao2, flip_id)
                     var v3 = pack_data(x + 1, y, z, voxel_id, 4, ao3, flip_id)
 
-                    if _is_sky(heightmap, wx0 + x, wy0 + y, wz0 + z - 1):
+                    if _is_sky(nh, wx0 + x, wy0 + y, wz0 + z - 1):
                         if flip_id:
                             index = add_data6(vertex_data, index, v3, v0, v1, v3, v1, v2)
                         else:
@@ -430,7 +422,7 @@ def build_chunk_mesh(world_voxels: Pointer[UInt8, MutUntrackedOrigin],
                     var v2 = pack_data(x + 1, y + 1, z + 1, voxel_id, 5, ao2, flip_id)
                     var v3 = pack_data(x + 1, y, z + 1, voxel_id, 5, ao3, flip_id)
 
-                    if _is_sky(heightmap, wx0 + x, wy0 + y, wz0 + z + 1):
+                    if _is_sky(nh, wx0 + x, wy0 + y, wz0 + z + 1):
                         if flip_id:
                             index = add_data6(vertex_data, index, v3, v1, v0, v3, v2, v1)
                         else:
