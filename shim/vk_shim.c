@@ -591,12 +591,38 @@ static int create_swapchain_objects(void)
     if (caps.maxImageCount > 0 && img_count > caps.maxImageCount)
         img_count = caps.maxImageCount;
 
-    /* extent (window is fixed-size) */
-    if (caps.currentExtent.width != 0xFFFFFFFFu)
+    /* extent: match what the compositor actually displays.
+     * currentExtent is authoritative on X11; compositors that do not
+     * report one (currentExtent == 0xFFFFFFFF, e.g. Wayland) need the
+     * window's own Vulkan drawable size -- falling back to
+     * maxImageExtent (the whole monitor) made the compositor stretch a
+     * full-monitor swapchain image into the smaller window, visibly
+     * distorting the world's proportions. */
+    if (caps.currentExtent.width != 0xFFFFFFFFu
+        && caps.currentExtent.width != 0) {
         swap_extent = caps.currentExtent;
-    else {
-        swap_extent.width = caps.maxImageExtent.width;
-        swap_extent.height = caps.maxImageExtent.height;
+    } else {
+        int dw = 0, dh = 0;
+        vke_sdl_drawable_size(&dw, &dh);
+        if (dw <= 0 || dh <= 0)
+            vke_window_size(&dw, &dh);
+        if (dw <= 0 || dh <= 0) {
+            dw = (int)caps.maxImageExtent.width;
+            dh = (int)caps.maxImageExtent.height;
+        }
+        if (dw < (int)caps.minImageExtent.width)
+            dw = (int)caps.minImageExtent.width;
+        if (dw > (int)caps.maxImageExtent.width)
+            dw = (int)caps.maxImageExtent.width;
+        if (dh < (int)caps.minImageExtent.height)
+            dh = (int)caps.minImageExtent.height;
+        if (dh > (int)caps.maxImageExtent.height)
+            dh = (int)caps.maxImageExtent.height;
+        swap_extent.width = (uint32_t)dw;
+        swap_extent.height = (uint32_t)dh;
+        fprintf(stderr, "[vke] surface reports no currentExtent: using "
+                        "window drawable size %ux%u\n",
+                swap_extent.width, swap_extent.height);
     }
 
     VkSwapchainCreateInfoKHR ci = {0};
@@ -1058,6 +1084,123 @@ void vke_fb_size(int *w, int *h)
     /* actual swapchain extent (drives the settings-menu layout) */
     if (w) *w = (int)swap_extent.width;
     if (h) *h = (int)swap_extent.height;
+}
+
+/* ---- persisted options (options.txt) ----------------------------------
+ * The ESC menu persists the render distance and the GUI scale so the
+ * settings survive restarts (like Minecraft's options.txt). The file is
+ * resolved with the same search order as the game data (shaders/spv,
+ * assets/): working directory first, then the executable's parent
+ * directory (the project root for build/minecraft), then the
+ * executable's own directory -- so reads find what writes wrote no
+ * matter where the game was launched from. Format: one "key=value" per
+ * line, '#' starts a comment. */
+#define CFG_MAX_FILE (16 * 1024)
+
+static const char *config_resolve(char *buf, size_t buflen, int for_write)
+{
+    const char *name = "options.txt";
+    if (access(name, R_OK) == 0)
+        return name;
+    const char *ed = exe_dir();
+    if (ed[0] != '\0') {
+        if (snprintf(buf, buflen, "%s/../%s", ed, name) < (int)buflen
+            && (for_write ? 1 : access(buf, R_OK) == 0))
+            return buf;
+        if (snprintf(buf, buflen, "%s/%s", ed, name) < (int)buflen
+            && (for_write ? 1 : access(buf, R_OK) == 0))
+            return buf;
+    }
+    return name;   /* last resort: the working directory */
+}
+
+int vke_config_read_int(const char *key, int def)
+{
+    char buf[CFG_MAX_FILE];
+    char path[600];
+    const char *p = config_resolve(path, sizeof(path), 0);
+    FILE *f = fopen(p, "rb");
+    if (!f)
+        return def;
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    size_t klen = strlen(key);
+    char *line = buf;
+    while (line) {
+        while (*line == ' ' || *line == '\t')
+            line++;
+        if ((size_t)(strncmp(line, key, klen)) == 0 && line[klen] == '=') {
+            return atoi(line + klen + 1);
+        }
+        char *nl = strchr(line, '\n');
+        line = nl ? nl + 1 : NULL;
+    }
+    return def;
+}
+
+void vke_config_write_int(const char *key, int value)
+{
+    /* rewrite the file keeping every other line intact */
+    char buf[CFG_MAX_FILE];
+    char path[600];
+    const char *p = config_resolve(path, sizeof(path), 1);
+    buf[0] = '\0';
+    FILE *f = fopen(p, "rb");
+    if (f) {
+        size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+        fclose(f);
+        buf[n] = '\0';
+    }
+    char out[CFG_MAX_FILE];
+    size_t off = 0, klen = strlen(key);
+    int found = 0;
+    char *line = buf;
+    while (line && *line) {
+        char *nl = strchr(line, '\n');
+        size_t llen = nl ? (size_t)(nl - line) : strlen(line);
+        char save = line[llen];
+        line[llen] = '\0';
+        const char *s = line;
+        while (*s == ' ' || *s == '\t')
+            s++;
+        int is_key = (strncmp(s, key, klen) == 0 && s[klen] == '=');
+        int is_comment = (*s == '#');
+        line[llen] = save;
+        if (!is_key) {
+            /* keep unrelated keys + comments; drop empty lines */
+            if (!is_comment && llen == 0) {
+                line = nl ? nl + 1 : NULL;
+                continue;
+            }
+            if (off + llen + 2 < sizeof(out)) {
+                memcpy(out + off, line, llen);
+                off += llen;
+                out[off++] = '\n';
+            }
+        } else {
+            found = 1;
+            if (off + klen + 32 < sizeof(out)) {
+                memcpy(out + off, key, klen);
+                off += klen;
+                off += (size_t)snprintf(out + off, 32, "=%d\n", value);
+            }
+        }
+        line = nl ? nl + 1 : NULL;
+    }
+    if (!found && off + klen + 32 < sizeof(out)) {
+        memcpy(out + off, key, klen);
+        off += klen;
+        off += (size_t)snprintf(out + off, 32, "=%d\n", value);
+    }
+    out[off] = '\0';
+    f = fopen(p, "wb");
+    if (!f) {
+        fprintf(stderr, "[vke] cannot write %s\n", p);
+        return;
+    }
+    fwrite(out, 1, off, f);
+    fclose(f);
 }
 
 /* ---- globals UBO staging -------------------------------------------

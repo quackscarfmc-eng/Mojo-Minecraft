@@ -9,12 +9,18 @@
 #     (cx, cz) hash table, with columns generated on demand and freed
 #     when they fall out of range;
 #   * update() streams around the camera: generates columns out to
-#     render_dist + LOAD_MARGIN (nearest ring first, under a per-frame
-#     time budget), meshes chunks out to render_dist once their full
-#     8-neighborhood of voxel data exists, and frees columns beyond a
-#     hysteresis ring;
+#     mesh_r + LOAD_MARGIN (mesh_r = render_dist + MESH_MARGIN, see
+#     below), meshes chunks out to mesh_r once their full 8-neighborhood
+#     of voxel data exists, and frees columns beyond a hysteresis ring;
 #   * the render distance is a live setting (ESC menu, 2..32 chunks) --
 #     raising it starts loading the new rings, lowering it trims them;
+#   * "HALF RENDERING" (anti-popping): meshes are built and drawn
+#     MESH_MARGIN rings PAST the render-distance cutoff, with a per-draw
+#     alpha that fades 1 -> 0 across FADE_BLOCKS past the cutoff. Terrain
+#     past the cutoff is therefore rendered half (translucent against
+#     the sky) instead of absent, and the extra rings are mesh hysteresis:
+#     normal walking never lets the meshed frontier dip below the render
+#     distance, so the fog wall no longer pulses on chunk crossings;
 #   * terrain shape is a pure function of (seed, x, z) with per-column
 #     RNG (terrain_gen.mojo), so generation order never changes the world;
 #   * get_height() is still used once per frame for the camera-underground
@@ -44,6 +50,7 @@ from settings import (
     CHUNK_SIZE, CHUNK_AREA, CHUNK_VOL, CHUNK_SHIFT, CHUNK_MASK, WORLD_H,
     RENDER_DIST_CHUNKS_DEFAULT, RENDER_DIST_CHUNKS_MIN,
     RENDER_DIST_CHUNKS_MAX, LOAD_MARGIN_CHUNKS, UNLOAD_MARGIN_CHUNKS,
+    MESH_MARGIN_CHUNKS, FADE_BLOCKS, DRAW_SLACK_BLOCKS, PRELOAD_MESH_RINGS,
     RENDER_DIST_CAVE, GEN_BUDGET_MS, MESH_BUDGET_MS, UNLOAD_PER_FRAME,
     SEED_DEFAULT, DIRT,
 )
@@ -73,8 +80,15 @@ struct World:
     var cave_vertices: Int        # cave-stream vertices (drawn underground)
     # render config: render distance in chunks is the live ESC-menu value
     var render_dist_chunks: Int
-    var render_dist2: Float64     # squared render distance for culling
+    var render_dist2: Float64     # squared DRAW radius (cutoff + fade band)
     var cave_dist2: Float64       # squared render distance for cave chunks
+    # largest Chebyshev ring around the camera whose columns are ALL
+    # meshed (<= render_dist + MESH_MARGIN): the streaming frontier. The
+    # fog envelope caps its end near this radius so geometry that is
+    # still appearing (streaming lag, freshly raised render distance)
+    # always materializes behind 100% fog -- see _built_radius() /
+    # fog_cap_blocks().
+    var built_radius_chunks: Int
     var gen_state: NoiseState     # noise tables + seed for get_height()
     var seed: Int
     var mesh_upload: Bool         # False = headless test mode (no GPU)
@@ -99,7 +113,6 @@ struct World:
         self.surface_vertices = 0
         self.cave_vertices = 0
         self.render_dist_chunks = RENDER_DIST_CHUNKS_DEFAULT
-        var rd = Float64(RENDER_DIST_CHUNKS_DEFAULT)
         try:
             var v = vke_env_int("VKE_RENDER_DIST")
             if v > 0:
@@ -108,12 +121,24 @@ struct World:
                 if v > RENDER_DIST_CHUNKS_MAX:
                     v = RENDER_DIST_CHUNKS_MAX
                 self.render_dist_chunks = v
-                rd = Float64(v)
         except:
             pass
-        self.render_dist2 = (rd * CHUNK_SIZE + CHUNK_SIZE) * \
-            (rd * CHUNK_SIZE + CHUNK_SIZE)
+        # draw cull radius: the render-distance cutoff plus the
+        # half-render fade band plus slack (see rec_render / settings)
+        var rb = Float64(self.render_dist_chunks) * Float64(CHUNK_SIZE) \
+            + FADE_BLOCKS + DRAW_SLACK_BLOCKS
+        self.render_dist2 = rb * rb
         self.cave_dist2 = Float64(RENDER_DIST_CAVE) * Float64(RENDER_DIST_CAVE)
+        # preload_area() synchronously meshes min(rd+1, PRELOAD_MESH_RINGS)
+        # rings around the spawn, so the meshed frontier starts there
+        # (agrees with the first _built_radius() scan -> no first-frame
+        # fog snap; the budgets then grow it out to the mesh radius).
+        # Inlined: calling a method on the not-yet-initialized self is
+        # rejected by Mojo's __init__ checker.
+        var pre_r = self.render_dist_chunks + 1
+        if pre_r > PRELOAD_MESH_RINGS:
+            pre_r = PRELOAD_MESH_RINGS
+        self.built_radius_chunks = pre_r
         self.gen_state = NoiseState(1)
         self.seed = SEED_DEFAULT
         self.mesh_upload = True
@@ -130,8 +155,25 @@ struct World:
         if chunks == self.render_dist_chunks:
             return
         self.render_dist_chunks = chunks
-        var rb = Float64(chunks) * Float64(CHUNK_SIZE) + Float64(CHUNK_SIZE)
+        # draw cull radius: cutoff + half-render fade band + slack
+        var rb = Float64(chunks) * Float64(CHUNK_SIZE) \
+            + FADE_BLOCKS + DRAW_SLACK_BLOCKS
         self.render_dist2 = rb * rb
+
+    def mesh_radius_chunks(self) -> Int:
+        # chunks are MESHED (and drawn, translucent) out to this ring:
+        # the render-distance cutoff plus the half-render margin
+        return self.render_dist_chunks + MESH_MARGIN_CHUNKS
+
+    def preload_mesh_r(self) -> Int:
+        # synchronous startup radius: render distance + 1 (the fade band
+        # anchor), capped so a high render distance does not freeze
+        # startup building thousands of meshes -- the rest streams in
+        # under the per-frame budgets while the fog opens smoothly
+        var r = self.render_dist_chunks + 1
+        if r > PRELOAD_MESH_RINGS:
+            r = PRELOAD_MESH_RINGS
+        return r
 
     # ---- column lifecycle ----
 
@@ -198,11 +240,12 @@ struct World:
     # ---- streaming ----
 
     def _gen_rings(mut self, cam: Camera, budget_ms: Float64) raises -> Bool:
-        # generate columns nearest-first out to LOAD_R; True when complete
+        # generate columns nearest-first out to mesh_r + LOAD_R; True when
+        # complete
         var t0 = vke_time_ns()
         var pcx = Int(floor(Float64(cam.position[0]) / CHUNK_SIZE))
         var pcz = Int(floor(Float64(cam.position[2]) / CHUNK_SIZE))
-        var load_r = self.render_dist_chunks + LOAD_MARGIN_CHUNKS
+        var load_r = self.mesh_radius_chunks() + LOAD_MARGIN_CHUNKS
         for r in range(0, load_r + 1):
             for dz in range(-r, r + 1):
                 for dx in range(-r, r + 1):
@@ -216,12 +259,13 @@ struct World:
         return True
 
     def _mesh_rings(mut self, cam: Camera, budget_ms: Float64) raises -> Bool:
-        # mesh columns nearest-first out to the render distance; a column
-        # is meshable once all 8 neighbors are generated. True when done.
+        # mesh columns nearest-first out to the MESH radius (render
+        # distance + the half-render margin); a column is meshable once
+        # all 8 neighbors are generated. True when done.
         var t0 = vke_time_ns()
         var pcx = Int(floor(Float64(cam.position[0]) / CHUNK_SIZE))
         var pcz = Int(floor(Float64(cam.position[2]) / CHUNK_SIZE))
-        var rd = self.render_dist_chunks
+        var rd = self.mesh_radius_chunks()
         for r in range(0, rd + 1):
             for dz in range(-r, r + 1):
                 for dx in range(-r, r + 1):
@@ -254,7 +298,7 @@ struct World:
         # UNLOAD_PER_FRAME per frame so mesh-free fence waits stay short
         var pcx = Int(floor(Float64(cam.position[0]) / CHUNK_SIZE))
         var pcz = Int(floor(Float64(cam.position[2]) / CHUNK_SIZE))
-        var limit = self.render_dist_chunks + LOAD_MARGIN_CHUNKS \
+        var limit = self.mesh_radius_chunks() + LOAD_MARGIN_CHUNKS \
             + UNLOAD_MARGIN_CHUNKS
         var freed = 0
         var i = 0
@@ -264,7 +308,7 @@ struct World:
                 var ddx = Int(col.cx) - pcx
                 var ddz = Int(col.cz) - pcz
                 if max(abs(ddx), abs(ddz)) > limit:
-                    grid_remove(self.grid, Int(col.cx), Int(col.cz))
+                    _ = grid_remove(self.grid, Int(col.cx), Int(col.cz))
                     freed += 1
                     self.stream_cols_freed += 1
                     if freed >= UNLOAD_PER_FRAME:
@@ -272,20 +316,88 @@ struct World:
                     continue    # re-scan this slot (a free slot moved in)
             i += 1
 
+    def _built_radius(mut self, cam: Camera) raises:
+        # recompute the meshed frontier: the largest Chebyshev ring R
+        # (0..mesh radius) around the camera chunk whose columns are all
+        # present AND meshed. The first ring that still contains a missing
+        # or unmeshed column ends the scan (rings are visited nearest
+        # first, so everything inside R is verified).
+        #
+        # A chunk at Chebyshev ring k has its nearest fragment at radial
+        # distance >= (k-1) * CHUNK_SIZE for any camera offset inside its
+        # own chunk, so with the frontier at R every chunk that can still
+        # appear sits at radial distance >= R * CHUNK_SIZE -- capping the
+        # fog end just below that hides ALL pop-in/pop-out, whatever the
+        # streaming lag is (walking, flying, or a freshly raised render
+        # distance at 24..32 chunks). The half-render margin means R is
+        # normally render_dist + 3, well past the cutoff, so walking
+        # never drags the fog wall inward.
+        var pcx = Int(floor(Float64(cam.position[0]) / CHUNK_SIZE))
+        var pcz = Int(floor(Float64(cam.position[2]) / CHUNK_SIZE))
+        var rd = self.mesh_radius_chunks()
+        var built = rd
+        var hole = False
+        for r in range(0, rd + 1):
+            if hole:
+                break
+            for dz in range(-r, r + 1):
+                if hole:
+                    break
+                for dx in range(-r, r + 1):
+                    if max(abs(dx), abs(dz)) != r:
+                        continue
+                    var slot = grid_get(self.grid, pcx + dx, pcz + dz)
+                    var ok = False
+                    if slot >= 0:
+                        ok = self.grid.cols[unsafe_offset=slot].meshed
+                    if not ok:
+                        built = r - 1
+                        hole = True
+                        break
+        if built < 0:
+            built = 0
+        self.built_radius_chunks = built
+
+    def fog_cap_blocks(self) -> Float64:
+        # radial distance (blocks) at which geometry may still appear:
+        # the fog must reach full opacity just before it. With the
+        # half-render margin the frontier normally sits at
+        # render_dist + MESH_MARGIN, so the cap is the end of the fade
+        # band (cutoff + FADE_BLOCKS); while streaming lags (fast flight,
+        # a freshly raised render distance) the smaller frontier binds.
+        var b = self.built_radius_chunks
+        if b < 0:
+            b = 0
+        var cap = Float64(b) * Float64(CHUNK_SIZE)
+        var band_end = Float64(self.render_dist_chunks) * Float64(CHUNK_SIZE) \
+            + FADE_BLOCKS
+        if cap > band_end:
+            cap = band_end
+        return cap
+
     def update(mut self, cam: Camera) raises:
         # per-frame streaming: edits ray -> unload -> generation -> meshing.
         # Meshing runs every frame (columns whose 8-neighborhood exists are
         # meshed) so the world fills in while the generation frontier is
-        # still expanding.
+        # still expanding. The meshed frontier is then measured so the fog
+        # envelope (shader_program.update) can cap itself behind it.
         ray_cast(self.voxel_handler, cam, self.grid)
         self._unload_rings(cam)
         var _gen_done = self._gen_rings(cam, GEN_BUDGET_MS)
         var _mesh_done = self._mesh_rings(cam, MESH_BUDGET_MS)
+        self._built_radius(cam)
         self.stream_frames += 1
 
     def preload_area(mut self, cx: Int, cz: Int) raises:
-        # synchronous initial load around the spawn column (no budgets)
-        var load_r = self.render_dist_chunks + LOAD_MARGIN_CHUNKS
+        # synchronous initial load around the spawn column (no budgets).
+        # Meshes preload_mesh_r() rings (the render distance + 1 for the
+        # fade anchor, CAPPED at PRELOAD_MESH_RINGS) and generates one
+        # ring beyond that (mesh neighborhoods); the remaining half-render
+        # rings fill in via the background budgets within the first
+        # seconds, behind the fog -- a high render distance never freezes
+        # startup.
+        var mesh_r = self.preload_mesh_r()
+        var load_r = mesh_r + 1
         for r in range(0, load_r + 1):
             for dz in range(-r, r + 1):
                 for dx in range(-r, r + 1):
@@ -293,7 +405,7 @@ struct World:
                         continue
                     if grid_get(self.grid, cx + dx, cz + dz) < 0:
                         self.generate_column_at(cx + dx, cz + dz)
-        for r in range(0, self.render_dist_chunks + 1):
+        for r in range(0, mesh_r + 1):
             for dz in range(-r, r + 1):
                 for dx in range(-r, r + 1):
                     if max(abs(dx), abs(dz)) != r:
@@ -314,6 +426,9 @@ struct World:
         ) - Float64(CAVE_TOP_MARGIN)
         var rd2 = self.render_dist2
         var cd2 = self.cave_dist2
+        # half-render fade band: alpha 1 at the cutoff, 0 at its far edge
+        var fade_lo = Float64(self.render_dist_chunks) * Float64(CHUNK_SIZE)
+        var fade_hi = fade_lo + FADE_BLOCKS
         for i in range(self.grid.col_count):
             var col = self.grid.cols[unsafe_offset=i]
             if not col.used:
@@ -322,7 +437,8 @@ struct World:
             var cz = Int(col.cz)
             for cy in range(COL_CHUNKS):
                 var rec = col.recs[unsafe_offset=cy]
-                rec_render(rec, cam, rd2, cam_under, cd2, cx, cy, cz)
+                rec_render(rec, cam, rd2, cam_under, cd2, cx, cy, cz,
+                           fade_lo, fade_hi)
 
     # ---- voxel edits ----
 
@@ -475,7 +591,6 @@ struct World:
         var t1 = vke_time_ns()
         var total = 0
         var meshed = 0
-        var verts = 0
         var sverts = 0
         var cverts = 0
         for i in range(self.grid.col_count):

@@ -5,9 +5,9 @@
 # instead (frustum.mojo stays import-cycle free).
 
 from glm import Vec3, dot3
-from settings import V_FOV, H_FOV, NEAR, FAR, CHUNK_SPHERE_RADIUS
+from settings import V_FOV, NEAR, FAR, CHUNK_SPHERE_RADIUS
 
-from std.math import cos, tan
+from std.math import cos, tan, sqrt
 
 struct Frustum(ImplicitlyCopyable):
     var factor_y: Float64
@@ -15,14 +15,18 @@ struct Frustum(ImplicitlyCopyable):
     var factor_x: Float64
     var tan_x: Float64
 
-    def __init__(out self):
+    def __init__(out self, aspect: Float64):
+        # derived from the ACTUAL framebuffer aspect (the monitor-derived
+        # window is rarely exactly 16:9): a stale hardcoded aspect would
+        # make the culler narrow/wide relative to the projection and
+        # chunks would pop at the left/right screen edges
         var half_y = V_FOV * 0.5
         self.factor_y = 1.0 / cos(half_y)
         self.tan_y = tan(half_y)
 
-        var half_x = H_FOV * 0.5
-        self.factor_x = 1.0 / cos(half_x)
-        self.tan_x = tan(half_x)
+        var tan_x = self.tan_y * aspect    # tan(half_x)
+        self.tan_x = tan_x
+        self.factor_x = sqrt(1.0 + tan_x * tan_x)    # 1 / cos(half_x)
 
 def frustum_is_on_frustum(f: Frustum, position: Vec3, forward: Vec3,
                          up: Vec3, right: Vec3, center: Vec3) -> Bool:

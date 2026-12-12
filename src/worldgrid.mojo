@@ -74,7 +74,7 @@ def _zero_bytes(p: Pointer[UInt8, MutUntrackedOrigin], n: Int) raises:
     # generation only fills voxels up to each column's surface, and air
     # above it must read as 0 (malloc reuse would otherwise surface stale
     # bytes as phantom solid blocks)
-    external_call["memset", c_size_t](p, 0, c_size_t(n))
+    _ = external_call["memset", c_size_t](p, 0, c_size_t(n))
 
 
 def pack_key(cx: Int, cz: Int) -> Int64:
@@ -226,6 +226,19 @@ def grid_get(g: WorldGrid, cx: Int, cz: Int) -> Int:
     return -1
 
 
+def _alloc_slot(mut g: WorldGrid) raises -> Int:
+    # the next column-pool slot: a freed one when available, else the
+    # tail of the pool (growing it when full)
+    if g.free_len > 0:
+        g.free_len -= 1
+        return Int(g.free_slots[unsafe_offset=g.free_len])
+    if g.col_count == g.col_cap:
+        _grow_cols(g)
+    var s = g.col_count
+    g.col_count += 1
+    return s
+
+
 def grid_place(mut g: WorldGrid, cx: Int, cz: Int, col: ChunkColumn) raises:
     # insert a fully initialized column (hash grow handled here);
     # (cx, cz) must not already be present
@@ -241,15 +254,7 @@ def grid_place(mut g: WorldGrid, cx: Int, cz: Int, col: ChunkColumn) raises:
             j = 0
     g.keys[unsafe_offset=j] = k
 
-    var slot = -1
-    if g.free_len > 0:
-        g.free_len -= 1
-        slot = Int(g.free_slots[unsafe_offset=g.free_len])
-    else:
-        if g.col_count == g.col_cap:
-            _grow_cols(g)
-        slot = g.col_count
-        g.col_count += 1
+    var slot = _alloc_slot(g)
     g.cols[unsafe_offset=slot] = col
     g.cols[unsafe_offset=slot].used = True
     g.vals[unsafe_offset=j] = Int32(slot)

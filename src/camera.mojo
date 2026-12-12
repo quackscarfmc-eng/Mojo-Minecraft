@@ -1,6 +1,6 @@
 # camera.mojo -- translated from camera.py (PyGLM -> glm.mojo)
 
-from std.math import cos, sin
+from std.math import abs, cos, sin
 
 from glm import (
     Vec3, Mat4, vec3, dot3, cross3, normalize3, vscale3,
@@ -20,6 +20,7 @@ struct Camera(ImplicitlyCopyable):
     var forward: Vec3
     var m_proj: Mat4
     var m_view: Mat4
+    var aspect: Float64          # framebuffer aspect (re-projection basis)
     var frustum: Frustum
 
     def __init__(out self, position: Vec3, yaw: Float64, pitch: Float64):
@@ -31,13 +32,27 @@ struct Camera(ImplicitlyCopyable):
         self.right = vec3(1.0, 0.0, 0.0)
         self.forward = vec3(0.0, 0.0, -1.0)
 
+        self.aspect = ASPECT_RATIO
         # Vulkan-native perspective (see glm.mojo mat4_perspective)
         self.m_proj = mat4_perspective(
             Float32(V_FOV), Float32(ASPECT_RATIO), Float32(NEAR), Float32(FAR)
         )
         self.m_view = mat4_identity()
 
-        self.frustum = Frustum()
+        self.frustum = Frustum(ASPECT_RATIO)
+
+    def set_aspect(mut self, aspect: Float64):
+        # keep the projection + cull frustum in sync with the real
+        # framebuffer aspect; a no-op when the size did not change
+        if aspect <= 0.0:
+            return
+        if abs(aspect - self.aspect) < 0.001:
+            return
+        self.aspect = aspect
+        self.m_proj = mat4_perspective(
+            Float32(V_FOV), Float32(aspect), Float32(NEAR), Float32(FAR)
+        )
+        self.frustum = Frustum(aspect)
 
     def update(mut self):
         self.update_vectors()

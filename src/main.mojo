@@ -20,7 +20,7 @@
 from std.math import floor
 
 from settings import (
-    WIN_RES_W, WIN_RES_H, SEED_DEFAULT,
+    SEED_DEFAULT,
     BG_COLOR_R, BG_COLOR_G, BG_COLOR_B,
     RENDER_DIST_CHUNKS_MIN, RENDER_DIST_CHUNKS_MAX, CHUNK_SIZE, CHUNK_VOL,
     DIRT, WORLD_BY,
@@ -40,9 +40,10 @@ from vk import (
     vke_poll_events, vke_time_poll, vke_time_secs, vke_time_delta_ms,
     vke_begin_frame, vke_begin_renderpass, vke_end_frame,
     VKE_EVT_QUIT, VKE_EVT_ESC, VKE_EVT_LCLICK, VKE_EVT_RCLICK,
-    vke_env_flag, vke_env_int, vke_time_ns,
+    vke_env_flag, vke_env_int, vke_env_int2, vke_time_ns,
     vke_set_ui_mode, vke_mouse_x, vke_mouse_y, vke_mouse_lheld,
-    vke_mouse_rel,
+    vke_mouse_rel_drain, vke_fb_size, vke_config_read_int,
+    vke_config_write_int,
 )
 
 
@@ -130,8 +131,6 @@ def run_world_bench() raises:
         var verts_above_ground = 0
         for i in range(world.grid.col_count):
             var col = world.grid.cols[unsafe_offset=i]
-            var cx = Int(col.cx)
-            var cz = Int(col.cz)
             for cy in range(12):
                 var rec = col.recs[unsafe_offset=cy]
                 if rec.is_empty:
@@ -207,7 +206,7 @@ def run_stream_test() raises:
     var col0 = world.grid.cols[unsafe_offset=grid_get(world.grid, 2, 2)]
     for i in range(Int(col0.stored_chunks) * CHUNK_VOL):
         hash0 += Int(col0.voxels[unsafe_offset=i])
-    grid_remove(world.grid, 2, 2)
+    _ = grid_remove(world.grid, 2, 2)
     failures += _report(grid_get(world.grid, 2, 2) < 0, "column unloaded")
     world.generate_column_at(2, 2)
     var hash1 = 0
@@ -241,8 +240,11 @@ def run_stream_test() raises:
         sep="",
     )
     failures += _report(
-        used <= 800, "unload keeps the live column count bounded"
+        used <= 900, "unload keeps the live column count bounded"
     )
+    # bound: load radius is rd + MESH_MARGIN(3) + LOAD_MARGIN(2) rings
+    # and unloading keeps one more hysteresis ring, so at rd=8 the live
+    # square is about (2*(8+3+2+1)+1)^2 = 29^2 = 841 columns
     var pcx = Int(Float64(100.5 + 259.0 * 6.0)) >> 5
     failures += _report(
         grid_get(world.grid, pcx, 3) >= 0, "walk destination loaded"
@@ -294,9 +296,10 @@ def main() raises:
     # ---- VKE_STREAM_TEST=1: headless streaming integration test ----
     var stream_test = False
     try:
-        stream_test = vke_env_flag("VKE_STREAM_TEST")
+        if vke_env_flag("VKE_STREAM_TEST"):
+            stream_test = True
     except:
-        stream_test = False
+        pass
     if stream_test:
         run_stream_test()
         return
@@ -304,15 +307,32 @@ def main() raises:
     # ---- VKE_BENCH=1: headless benchmark (no window / GPU) ----
     var bench = False
     try:
-        bench = vke_env_flag("VKE_BENCH")
+        if vke_env_flag("VKE_BENCH"):
+            bench = True
     except:
-        bench = False
+        pass
     if bench:
         run_world_bench()
         return
 
     # ---- VoxelEngine.__init__ ----
-    var rc = vke_init(WIN_RES_W, WIN_RES_H, "Minecraft (Mojo + Vulkan)")
+    # window size: pass 0 and the shim sizes the window from the monitor
+    # (85% of the usable desktop height) but LOCKED to the game's
+    # original 16:9 shape, so the GUI (ESC menu) scale follows the
+    # monitor while the game's proportions stay identical everywhere.
+    # VKE_WIN_W / VKE_WIN_H override both dimensions explicitly.
+    var win_w = 0
+    var win_h = 0
+    try:
+        var wenv = vke_env_int("VKE_WIN_W")
+        if wenv > 0:
+            win_w = wenv
+        var henv = vke_env_int("VKE_WIN_H")
+        if henv > 0:
+            win_h = henv
+    except:
+        pass
+    var rc = vke_init(win_w, win_h, "Minecraft (Mojo + Vulkan)")
     if rc != 0:
         print("failed to init the Vulkan backend")
         return
@@ -343,6 +363,23 @@ def main() raises:
                 Int(floor(sz / CHUNK_SIZE)))
     # resolve the spawn onto the terrain surface (collision physics)
     player.init_physics(scene.world.grid)
+    # render distance: VKE_RENDER_DIST won above; otherwise apply the
+    # persisted options.txt value (set through the ESC menu) on top of
+    # the default
+    var env_rd = 0
+    try:
+        var e = vke_env_int("VKE_RENDER_DIST")
+        if e > 0:
+            env_rd = e
+    except:
+        pass
+    if env_rd <= 0:
+        try:
+            var saved_rd = vke_config_read_int(String("render_distance"), 0)
+            if saved_rd > 0:
+                scene.world.set_render_dist(saved_rd)
+        except:
+            pass
     scene.ui.sync_rd(scene.world.render_dist_chunks)
     vke_set_ui_mode(0)                    # pointer grabbed, cursor hidden
 
@@ -355,7 +392,10 @@ def main() raises:
     #   VKE_AUTO_CLICK=<frame,x,y> inject one menu click at that frame
     #   VKE_AUTO_LOOK=<frame,yaw_deg,pitch_deg>
     #                              aim the camera at that frame (test shots)
+    #   VKE_AUTO_ESC accepts a comma LIST of frames (toggle at each),
+    #   e.g. "12,30": open the menu at 12, close it again at 30.
     var auto_esc = -1
+    var auto_esc2 = -1
     var auto_click = -1
     var auto_click_x = 0
     var auto_click_y = 0
@@ -364,9 +404,12 @@ def main() raises:
     var auto_look_pitch = 0.0
     try:
         # vke_env_int returns 0 for unset variables -- gate on presence
-        # first, or frame 0 would match and pop the menu at startup
+        # first, or frame 0 would match and pop the menu at startup.
+        # VKE_AUTO_ESC="12,30" toggles at frame 12 AND frame 30 (atoi
+        # reads the first, vke_env_int2 the one after the comma).
         if vke_env_flag("VKE_AUTO_ESC"):
             auto_esc = vke_env_int("VKE_AUTO_ESC")
+            auto_esc2 = vke_env_int2("VKE_AUTO_ESC")
         var click_env = vke_env_int("VKE_AUTO_CLICK")
         if click_env > 0:
             auto_click = click_env
@@ -379,6 +422,7 @@ def main() raises:
         auto_look_pitch = Float64(vke_env_int("VKE_AUTO_LOOK_PITCH"))
     except:
         auto_esc = -1
+        auto_esc2 = -1
 
     while is_running:
         # ---- handle_events ----
@@ -386,7 +430,7 @@ def main() raises:
         if (bits & VKE_EVT_QUIT) != 0:
             is_running = False
         # deterministic test hooks (see above)
-        if frame_idx == auto_esc:
+        if frame_idx == auto_esc or frame_idx == auto_esc2:
             bits |= VKE_EVT_ESC
         if frame_idx == auto_look:
             player.cam.yaw = auto_look_yaw * 3.141592653589793 / 180.0
@@ -401,7 +445,7 @@ def main() raises:
         if scene.ui.open:
             # ---- settings menu: pause the player, feed the UI ----
             # drain relative motion so resuming never snaps the camera
-            var (drain_x, drain_y) = vke_mouse_rel()
+            vke_mouse_rel_drain()
             var ui_bits = bits
             if frame_idx == auto_click:
                 ui_bits |= VKE_EVT_LCLICK
@@ -413,6 +457,20 @@ def main() raises:
             var res = scene.ui.handle(mx, my, ui_bits, vke_mouse_lheld())
             if res.rd_changed:
                 scene.world.set_render_dist(res.rd)
+                # persist the render distance (options.txt) so it
+                # survives restarts; a write failure must not kill the game
+                try:
+                    vke_config_write_int(String("render_distance"), res.rd)
+                except:
+                    pass
+            if res.gui_scale_pct > 0:
+                # persist the GUI-scale multiplier (percent of the monitor
+                # auto-scale) for the next launch
+                try:
+                    vke_config_write_int(String("gui_scale"),
+                                         res.gui_scale_pct)
+                except:
+                    pass
             if res.exit:
                 is_running = False
         else:
@@ -427,15 +485,28 @@ def main() raises:
         var delta_time = vke_time_delta_ms()
         var time_secs = vke_time_secs()  # pg.time.get_ticks() * 0.001
 
+        # keep the projection + cull frustum consistent with the real
+        # framebuffer aspect: the monitor-derived window is rarely exactly
+        # 16:9, and a stale aspect both stretches the world and makes the
+        # culler pop chunks at the left/right screen edges
+        var (fb_w, fb_h) = vke_fb_size()
+        if fb_h > 0:
+            player.cam.set_aspect(Float64(fb_w) / Float64(fb_h))
+
         if not scene.ui.open:
             player.update(scene.world.grid, delta_time)
         # streaming continues behind the menu (camera is paused, so this
         # usually drains to no-op within a few frames)
         scene.update(player.cam, state)
         # fog constants follow the (possibly menu-changed) render distance
-        pipelines.update(
+        # AND the world's meshed frontier: the fog reaches full opacity at
+        # min(render distance, frontier) so chunks that are still streaming
+        # in appear strictly behind the opaque band -- no pop-in/pop-out
+        scene.pipes.update(
             player.cam, time_secs,
             Float64(scene.world.render_dist_chunks) * Float64(CHUNK_SIZE),
+            scene.world.fog_cap_blocks(),
+            delta_time,
         )
 
         if trace > 0 and (frame_idx % 30 == 0 or trace >= 2):
@@ -450,6 +521,8 @@ def main() raises:
                 " ui=", scene.ui.open,
                 " cols=", scene.world.grid.col_count,
                 " rd=", scene.world.render_dist_chunks,
+                " built=", scene.world.built_radius_chunks,
+                " fog_end=", Int(scene.pipes.fog_end_cur),
             )
         frame_idx += 1
 

@@ -25,6 +25,9 @@ static const Uint8 *(*pSDL_GetKeyboardState)(int *);
 static Uint32 (*pSDL_GetRelativeMouseState)(int *, int *);
 static int   (*pSDL_SetRelativeMouseMode)(SDL_bool);
 static int   (*pSDL_GetMouseState)(int *, int *);
+static void  (*pSDL_GetWindowSize)(SDL_Window *, int *, int *);
+static int   (*pSDL_GetDisplayUsableBounds)(int, SDL_Rect *);
+static void  (*pSDL_Vulkan_GetDrawableSize)(SDL_Window *, int *, int *);
 static int   (*pSDL_ShowCursor)(int);
 static Uint64 (*pSDL_GetPerformanceCounter)(void);
 static Uint64 (*pSDL_GetPerformanceFrequency)(void);
@@ -37,6 +40,11 @@ static int g_keystate_num = 0;
 
 /* cached relative mouse motion for the current frame */
 static int g_rel_x = 0, g_rel_y = 0;
+
+/* VKE_AUTO_DRAG absolute-mouse injection state (see vke_poll_events):
+ * while a drag is running, the absolute position + held state come from
+ * here instead of SDL, so headless runs can exercise slider dragging */
+static int g_inj_x = 0, g_inj_y = 0, g_inj_held = 0, g_inj_active = 0;
 
 /* cached timing state (SDL performance counter) */
 static Uint64 g_last_counter = 0, g_now_counter = 0;
@@ -55,6 +63,8 @@ static Uint32 g_vk_ext_count = 0;
             return -1;                                                \
         }                                                             \
     } while (0)
+
+static void vke_pick_window_size(int *ww, int *wh, int req_w, int req_h);
 
 int vke_sdl_init(int width, int height, const char *title)
 {
@@ -76,6 +86,12 @@ int vke_sdl_init(int width, int height, const char *title)
     SDL_LOAD(SDL_GetRelativeMouseState);
     SDL_LOAD(SDL_SetRelativeMouseMode);
     SDL_LOAD(SDL_GetMouseState);
+    SDL_LOAD(SDL_GetWindowSize);
+    SDL_LOAD(SDL_GetDisplayUsableBounds);
+    /* optional (SDL >= 2.0.5 has it; guard every use): the Vulkan
+     * drawable size in PIXELS -- needed when the compositor does not
+     * report a swapchain currentExtent (Wayland) */
+    *(void **)(&pSDL_Vulkan_GetDrawableSize) = dlsym(lib, "SDL_Vulkan_GetDrawableSize");
     SDL_LOAD(SDL_ShowCursor);
     SDL_LOAD(SDL_GetPerformanceCounter);
     SDL_LOAD(SDL_GetPerformanceFrequency);
@@ -87,8 +103,19 @@ int vke_sdl_init(int width, int height, const char *title)
         fprintf(stderr, "[vke] SDL_Init failed: %s\n", pSDL_GetError());
         return -1;
     }
+
+    /* monitor-relative window: a dimension <= 0 asks for a window sized
+     * from the monitor but LOCKED to the game's original 16:9 shape
+     * (85% of the usable desktop height; see vke_pick_window_size) so
+     * the game's proportions are identical on every monitor -- only the
+     * SIZE follows the display. Explicit sizes pass through
+     * (VKE_WIN_W/VKE_WIN_H). */
+    int ww = 0, wh = 0;
+    vke_pick_window_size(&ww, &wh, width, height);
+    fprintf(stderr, "[vke] window: %dx%d\n", ww, wh);
+
     g_window = pSDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED,
-                                 SDL_WINDOWPOS_CENTERED, width, height,
+                                 SDL_WINDOWPOS_CENTERED, ww, wh,
                                  SDL_WINDOW_VULKAN);
     if (!g_window) {
         fprintf(stderr, "[vke] SDL_CreateWindow failed: %s\n", pSDL_GetError());
@@ -199,6 +226,52 @@ int vke_poll_events(void)
                     click_side[i] == 'r' ? "right" : "left", polls);
         }
     }
+
+    /* VKE_AUTO_DRAG="frame,from_x,from_y,to_x,frames": deterministic
+     * GUI-slider DRAG injection for headless testing. At the given poll
+     * the absolute mouse teleports to (from_x, from_y), a left click is
+     * injected and the button reads as HELD while the position lerps
+     * toward to_x over `frames` polls. This exercises the real UI drag
+     * path (click -> hold -> motion -> release) end to end. */
+    static long drag_frame = -1, drag_frames = 0;
+    static int drag_from_x = 0, drag_from_y = 0, drag_to_x = 0;
+    static int drag_active = 0, drag_parsed = 0;
+    if (!drag_parsed) {
+        drag_parsed = 1;
+        const char *e = getenv("VKE_AUTO_DRAG");
+        if (e) {
+            long f, fx, fy, tx, nf;
+            if (sscanf(e, "%ld,%ld,%ld,%ld,%ld", &f, &fx, &fy, &tx, &nf) == 5
+                && f > 0 && nf > 0) {
+                drag_frame = f;
+                drag_from_x = (int)fx;
+                drag_from_y = (int)fy;
+                drag_to_x = (int)tx;
+                drag_frames = nf;
+            }
+        }
+    }
+    if (drag_frame > 0) {
+        if (polls == drag_frame) {
+            g_inj_x = drag_from_x;
+            g_inj_y = drag_from_y;
+            g_inj_held = 1;
+            drag_active = drag_frames;
+            bits |= VKE_EVT_LCLICK;
+            fprintf(stderr, "[vke] VKE_AUTO_DRAG: start (%d,%d) -> %d over %ld polls\n",
+                    drag_from_x, drag_from_y, drag_to_x, drag_frames);
+        } else if (drag_active > 0) {
+            drag_active--;
+            long done = drag_frames - drag_active;
+            g_inj_x = drag_from_x + (int)((drag_to_x - drag_from_x) * done / drag_frames);
+            if (drag_active == 0) {
+                g_inj_held = 0;
+                fprintf(stderr, "[vke] VKE_AUTO_DRAG: released at x=%d\n", g_inj_x);
+            }
+        }
+        g_inj_active = (drag_active > 0);
+    }
+
     while (pSDL_PollEvent(&e)) {
         switch (e.type) {
         case SDL_QUIT:
@@ -287,6 +360,19 @@ int vke_env_int(const char *name)
     return (e && *e) ? atoi(e) : 0;
 }
 
+int vke_env_int2(const char *name)
+{
+    /* comma-list variant: atoi of the substring after the first comma
+     * ("12,30" -> 30, "12" -> -1, unset -> -1). Used by test hooks that
+     * take a frame LIST (VKE_AUTO_ESC="12,30"). */
+    const char *e = getenv(name);
+    if (!e || !*e) return -1;
+    const char *c = strchr(e, ',');
+    if (!c) return -1;
+    int v = atoi(c + 1);
+    return v > 0 ? v : -1;
+}
+
 void vke_mouse_rel_poll(void)
 {
     /* VKE_MOUSE="dx,dy,nf": deterministic mouse-motion injection for
@@ -342,6 +428,8 @@ void vke_set_ui_mode(int on)
 
 int vke_mouse_x(void)
 {
+    if (g_inj_active || g_inj_held)
+        return g_inj_x;
     int x = 0, y = 0;
     if (pSDL_GetMouseState) pSDL_GetMouseState(&x, &y);
     return x;
@@ -349,6 +437,8 @@ int vke_mouse_x(void)
 
 int vke_mouse_y(void)
 {
+    if (g_inj_active || g_inj_held)
+        return g_inj_y;
     int x = 0, y = 0;
     if (pSDL_GetMouseState) pSDL_GetMouseState(&x, &y);
     return y;
@@ -356,9 +446,83 @@ int vke_mouse_y(void)
 
 int vke_mouse_lheld(void)
 {
+    if (g_inj_active || g_inj_held)
+        return g_inj_held;
     if (!pSDL_GetMouseState) return 0;
     Uint32 st = pSDL_GetMouseState(NULL, NULL);
     return (st & SDL_BUTTON_LMASK) ? 1 : 0;
+}
+
+void vke_window_size(int *w, int *h)
+{
+    /* the window size in SDL's *logical* coordinates -- mouse coords from
+     * SDL_GetMouseState() live in this space, while the swapchain extent
+     * (vke_fb_size) may differ on HiDPI/scaled desktops. The settings menu
+     * uses the ratio between the two to map mouse positions onto its
+     * framebuffer-space layout. */
+    int ww = 0, wh = 0;
+    if (g_window && pSDL_GetWindowSize)
+        pSDL_GetWindowSize(g_window, &ww, &wh);
+    if (w) *w = ww;
+    if (h) *h = wh;
+}
+
+static void vke_pick_window_size(int *ww, int *wh, int req_w, int req_h)
+{
+    /* monitor-relative window sizing LOCKED TO 16:9 -- the game's
+     * original shape. Sizing each axis independently from the usable
+     * desktop area produced windows whose aspect followed the local
+     * taskbar/panel layout (rarely 16:9) and the view's proportions
+     * changed from the original 1600x900 game. Instead: take 85% of
+     * the usable desktop HEIGHT, derive the width from the 16:9 ratio,
+     * and clamp to the usable width (re-deriving the height if clamped).
+     * The result: the game keeps its proportions on every monitor and
+     * only the SIZE follows the display (what "GUI scale depends on the
+     * monitor" needs). Must run AFTER SDL_Init. Both VKE_WIN_W and
+     * VKE_WIN_H must be set together to override explicitly. */
+    if (req_w > 0 && req_h > 0) {
+        *ww = req_w;
+        *wh = req_h;
+        return;
+    }
+    SDL_Rect r;
+    if (pSDL_GetDisplayUsableBounds(0, &r) != 0 || r.w <= 0 || r.h <= 0) {
+        /* query failed: fall back to the historical fixed resolution */
+        *ww = 1600;
+        *wh = 900;
+        return;
+    }
+    int h = r.h * 85 / 100;
+    if (h < 720) h = 720;
+    if (h > r.h) h = r.h;
+    int w = h * 16 / 9;
+    if (w > r.w) {
+        w = r.w;
+        h = w * 9 / 16;
+        if (h > r.h) h = r.h;
+    }
+    *ww = w;
+    *wh = h;
+}
+
+void vke_sdl_drawable_size(int *w, int *h)
+{
+    /* the window's Vulkan drawable size in PIXELS (differs from
+     * SDL_GetWindowSize on HiDPI/Wayland). Used by the swapchain extent
+     * fallback: compositors that do not report a currentExtent
+     * (currentExtent == 0xFFFFFFFF, e.g. Wayland) must get the window's
+     * own drawable size -- NOT maxImageExtent (the whole monitor), or
+     * the compositor stretches the full-monitor swapchain image into
+     * the smaller window and the world's proportions break. */
+    int dw = 0, dh = 0;
+    if (g_window) {
+        if (pSDL_Vulkan_GetDrawableSize)
+            pSDL_Vulkan_GetDrawableSize(g_window, &dw, &dh);
+        else if (pSDL_GetWindowSize)
+            pSDL_GetWindowSize(g_window, &dw, &dh);
+    }
+    if (w) *w = dw;
+    if (h) *h = dh;
 }
 
 void vke_time_poll(void)

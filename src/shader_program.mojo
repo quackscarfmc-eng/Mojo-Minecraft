@@ -13,14 +13,18 @@
 #   float m_proj[16]; float m_view[16];
 #   vec4  bg_color_center;      # rgb + unused (was world center)
 #   vec4  params;               # water_line, water_area, cloud_scale, u_time
-#   vec4  fog;                  # x: chunk fog coefficient (render distance
-#                               #    dependent, hides the streaming edge),
-#                               # y: water alpha fade coefficient, z/w: spares
+#   vec4  fog;                  # x/y: fog START/END distances (RADIAL
+#                               #    view-space blocks) for the smoothstep
+#                               #    envelope that hides the streaming
+#                               #    frontier, z/w: spares
 #
-# The fog coefficients are recomputed from the render distance every
-# frame: the streamed world has no far "world edge" to hide, but chunk
-# loading needs a soft fade at the load frontier (1 - exp2(-c*d^2) hits
-# ~90% opacity at the render distance).
+# The fog envelope follows the world's MESHED frontier every frame:
+# update() receives the render distance AND the built frontier radius
+# (world.fog_cap_blocks) and caps the end at the smaller of the two, so
+# chunk meshes can only ever appear behind the fully-opaque band. The end
+# contracts instantly (a new chunk must never be visible early) and
+# expands at a capped rate (so the horizon opens up smoothly instead of
+# snapping when a burst of streaming completes).
 
 from camera import Camera
 from glm import Mat4
@@ -36,6 +40,11 @@ from vk import (
 )
 
 comptime GLOBALS_FLOATS = 44  # 176 bytes / 4
+# fog end expansion speed (blocks / second) while the meshed frontier
+# grows (streaming catch-up after a raise of the render distance); large
+# enough that a single-ring step looks instant, small enough that the
+# horizon opens smoothly instead of jumping
+comptime FOG_EXPAND_BLOCKS_PER_SEC: Float64 = 640.0
 
 struct Pipelines(ImplicitlyCopyable):
     var chunk: Int
@@ -43,10 +52,17 @@ struct Pipelines(ImplicitlyCopyable):
     var water: Int
     var clouds: Int
     var ui: Int
+    var fog_end_cur: Float64     # smoothed fog end (radial blocks)
 
     def __init__(out self) raises:
         # -------- shaders -------- #
-        self.chunk = vke_pipeline_create("chunk", VKE_VFMT_U32_1, VKE_PIPE_CULL)
+        self.chunk = vke_pipeline_create(
+            "chunk", VKE_VFMT_U32_1, VKE_PIPE_CULL | VKE_PIPE_BLEND
+        )
+        # blend is needed for the "half render" fade: chunks past the
+        # render-distance cutoff draw with a per-draw alpha < 1 (push
+        # misc.y), dissolving into the sky; alpha == 1 for the rest is a
+        # plain opaque draw
         self.voxel_marker = vke_pipeline_create(
             "voxel_marker", VKE_VFMT_F32_2_F32_3, VKE_PIPE_CULL | VKE_PIPE_BLEND
         )
@@ -64,6 +80,7 @@ struct Pipelines(ImplicitlyCopyable):
         if self.chunk == 0 or self.voxel_marker == 0 or self.water == 0 \
             or self.clouds == 0 or self.ui == 0:
             print("vke: pipeline creation failed (run build.sh first: shaders/spv/*.spv)")
+        self.fog_end_cur = 0.0
         self.set_uniforms_on_init()
 
     def set_uniforms_on_init(self) raises:
@@ -71,9 +88,18 @@ struct Pipelines(ImplicitlyCopyable):
         # the per-frame matrices; see update()
         pass
 
-    def update(self, cam: Camera, time_secs: Float64,
-               render_dist_blocks: Float64) raises:
+    def update(mut self, cam: Camera, time_secs: Float64,
+               render_dist_blocks: Float64, cap_blocks: Float64,
+               delta_ms: Float64) raises:
         # self.chunk['m_view'].write(...) etc -> one globals UBO write
+        #
+        # render_dist_blocks: the ESC-menu render distance in blocks
+        # (the "half-render" fade band starts there). cap_blocks: the
+        # world's MESHED frontier capped at the band end
+        # (world.fog_cap_blocks()) -- geometry can only appear at radial
+        # distances >= the frontier, so the fog must be fully opaque
+        # below that. fog.x/y = START/END radial distances (chunk.frag
+        # uses length(view_pos), so the envelope is direction-accurate).
         var g = vke_scratch_f32(GLOBALS_FLOATS * 4)
 
         # m_proj (column-major mat4)
@@ -92,15 +118,50 @@ struct Pipelines(ImplicitlyCopyable):
         g[unsafe_offset=37] = Float32(WATER_AREA)
         g[unsafe_offset=38] = Float32(CLOUD_SCALE)
         g[unsafe_offset=39] = Float32(time_secs)
-        # fog: chunk fog reaches ~90% opacity at the render distance and
-        # hides the streaming frontier (the world has no far edge to hide,
-        # but chunks pop in at the load rings). No clamps needed: the
-        # render distance spans 64..1020 blocks (c in 3.2e-6..8.1e-4).
-        var rd_blocks = render_dist_blocks
-        if rd_blocks < 64.0:
-            rd_blocks = 64.0
-        g[unsafe_offset=40] = Float32(3.32 / (rd_blocks * rd_blocks))
-        g[unsafe_offset=41] = Float32(2.30 / (rd_blocks * rd_blocks))
+        # fog: a smoothstep START/END envelope (chunk.frag/water.frag)
+        # layered over the "half-render" fade band:
+        #
+        #   * terrain past the render-distance cutoff is drawn
+        #     translucent (per-draw alpha 1 -> 0 across the fade band),
+        #     and the fog reaches full opacity at the END of that band,
+        #     so chunks materialise INSIDE a doubly-soft ramp -- visible
+        #     pop-in/pop-out is gone whatever the streaming lag is;
+        #   * END targets the meshed frontier capped at the band end,
+        #     minus a small margin (FP safety): any chunk that can still
+        #     appear lies at radial distance >= the frontier, behind the
+        #     fully-opaque band. The half-render margin keeps the
+        #     frontier normally 3 rings PAST the cutoff, so ordinary
+        #     walking never contracts the fog wall (no horizon pulsing);
+        #   * the end CONTRACTS instantly (never let a chunk appear early
+        #     while the frontier dips as the player moves) and EXPANDS at
+        #     FOG_EXPAND_BLOCKS_PER_SEC so the horizon opens smoothly as
+        #     streaming completes (e.g. after raising the render distance
+        #     to 24..32 chunks) instead of snapping;
+        #   * START trails END by a ramp of ~25% of the end distance
+        #     (capped): the last quarter of the view fades into exactly
+        #     the sky color, Minecraft-style.
+        var cur = self.fog_end_cur
+        var target_end = cap_blocks - 2.0
+        if target_end < 24.0:
+            target_end = 24.0
+        if cur <= 0.0:
+            cur = target_end    # first frame: start settled, no fade-in
+        elif target_end < cur:
+            cur = target_end    # frontier dipped: close in immediately
+        else:
+            var step = FOG_EXPAND_BLOCKS_PER_SEC * delta_ms * 0.001
+            if step > target_end - cur:
+                step = target_end - cur
+            cur += step
+        self.fog_end_cur = cur
+        var ramp = cur * 0.25
+        if ramp > 256.0:
+            ramp = 256.0
+        var start = cur - ramp
+        if start < 12.0:
+            start = 12.0
+        g[unsafe_offset=40] = Float32(start)
+        g[unsafe_offset=41] = Float32(cur)
         g[unsafe_offset=42] = Float32(0.0)
         g[unsafe_offset=43] = Float32(0.0)
 

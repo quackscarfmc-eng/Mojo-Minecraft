@@ -30,7 +30,11 @@ comptime MINOR_VER = 3
 comptime DEPTH_SIZE = 24
 comptime NUM_SAMPLES = 1  # antialiasing
 
-# resolution
+# resolution: FALLBACK only -- used when the monitor query fails. At
+# startup the shim sizes the window from the monitor (85% of the usable
+# desktop height, locked to this 16:9 shape; see shim/sdl_shim.c), so
+# the game's proportions are identical on every monitor and only the
+# SIZE follows the display. VKE_WIN_W / VKE_WIN_H override explicitly.
 comptime WIN_RES_W = 1600
 comptime WIN_RES_H = 900
 
@@ -73,6 +77,25 @@ comptime RENDER_DIST_CHUNKS_MIN = 2
 comptime RENDER_DIST_CHUNKS_MAX = 32
 comptime LOAD_MARGIN_CHUNKS = 2
 comptime UNLOAD_MARGIN_CHUNKS = 1              # extra hysteresis ring
+
+# ---- "half rendering": fade margin past the render-distance cutoff -----
+# The draw edge used to sit exactly at the mesh edge, so terrain blinked
+# in and out at the render-distance cutoff (very visible at high render
+# distances). Instead, meshes exist and are DRAWN a few rings PAST the
+# cutoff, translucent: a chunk's per-draw alpha slides 1 -> 0 across
+# FADE_BLOCKS past the cutoff (blended against the sky), while the fog
+# reaches full opacity at the far end of that band. Moving terrain now
+# materialises/dissolves gradually, and the extra rings act as mesh
+# hysteresis: normal walking can no longer make the fog wall dip.
+comptime MESH_MARGIN_CHUNKS = 3
+comptime FADE_BLOCKS: Float64 = Float64(MESH_MARGIN_CHUNKS * CHUNK_SIZE)  # 96
+comptime DRAW_SLACK_BLOCKS: Float64 = 48.0     # cull radius beyond the band
+# synchronous startup preload cap: the spawn area is meshed up to this
+# many rings (render distance + 1 for the fade anchor, CAPPED so a high
+# render distance does not freeze startup for tens of seconds building
+# thousands of meshes; the background streaming budgets fill the rest
+# while the fog opens smoothly behind the growing frontier)
+comptime PRELOAD_MESH_RINGS = 12
 # per-frame time budgets (milliseconds) for background streaming
 comptime GEN_BUDGET_MS: Float64 = 4.0
 comptime MESH_BUDGET_MS: Float64 = 4.0

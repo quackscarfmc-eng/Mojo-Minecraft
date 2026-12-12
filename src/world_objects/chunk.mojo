@@ -12,6 +12,7 @@
 # frustum + render-distance culled draw.
 
 from glm import Vec3, Mat4, vec3, mat4_translate
+from std.math import abs, sqrt
 from frustum import frustum_is_on_frustum
 from camera import Camera
 from settings import CHUNK_SIZE, CHUNK_VOL
@@ -19,7 +20,7 @@ from worldgrid import MeshNeighborhood, ChunkRec
 from meshes.chunk_mesh_builder import build_chunk_mesh
 from vk import (
     vke_scratch_u32, vke_scratch_f32, vke_mesh_create, vke_mesh_replace,
-    vke_mesh_free, vke_push_model, vke_free_u32, vke_mesh_draw,
+    vke_mesh_free, vke_push_model, vke_push_misc, vke_free_u32, vke_mesh_draw,
 )
 
 
@@ -92,7 +93,13 @@ def rec_free_meshes(mut rec: ChunkRec) raises:
 
 def rec_render(rec: ChunkRec, cam: Camera, render_dist2: Float64,
                cam_underground: Bool, cave_dist2: Float64,
-               cx: Int, cy: Int, cz: Int) raises:
+               cx: Int, cy: Int, cz: Int,
+               fade_lo: Float64, fade_hi: Float64) raises:
+    # fade_lo/hi: the "half-render" band boundaries in radial blocks --
+    # chunks at fade_lo (the render-distance cutoff) draw fully opaque,
+    # chunks at fade_hi draw at alpha 0, in between the per-draw alpha
+    # slides continuously, so terrain materialises/dissolves gradually
+    # past the cutoff instead of popping in and out of existence.
     if rec.is_empty:
         return
     if rec.surf_count == 0 and rec.cave_count == 0:
@@ -129,6 +136,35 @@ def rec_render(rec: ChunkRec, cam: Camera, render_dist2: Float64,
         for i in range(16):
             buf[unsafe_offset=i] = m[i]
         vke_push_model(buf)
+        # per-draw "half render" alpha: 1 inside the cutoff, sliding to 0
+        # across [fade_lo, fade_hi] measured to the chunk's bounding box
+        # (continuous in the camera position, so the fade glides as the
+        # player walks). Cave interiors stay opaque (sealed, near).
+        var alpha = 1.0
+        if not cave_only and fade_hi > fade_lo:
+            var qx = abs(dx) - 16.0
+            var qy = abs(dy) - 16.0
+            var qz = abs(dz) - 16.0
+            if qx < 0.0:
+                qx = 0.0
+            if qy < 0.0:
+                qy = 0.0
+            if qz < 0.0:
+                qz = 0.0
+            var near2 = qx * qx + qy * qy + qz * qz
+            if near2 > 0.0:
+                var d = sqrt(near2)
+                alpha = (fade_hi - d) / (fade_hi - fade_lo)
+                if alpha > 1.0:
+                    alpha = 1.0
+                if alpha < 0.0:
+                    alpha = 0.0
+        # push misc.y = per-draw alpha (chunk.vert passes it through to
+        # chunk.frag); pushed for EVERY draw so no stale fade leaks from
+        # a previous chunk
+        vke_push_misc(0.0, Float32(alpha), 0.0, 0.0)
         vke_mesh_draw(rec.surf_handle, rec.surf_count)
         if cam_underground and rec.cave_count > 0:
+            # cave stream: fully opaque (see above)
+            vke_push_misc(0.0, 1.0, 0.0, 0.0)
             vke_mesh_draw(rec.cave_handle, rec.cave_count)

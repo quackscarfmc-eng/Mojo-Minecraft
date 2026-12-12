@@ -63,6 +63,12 @@ def vke_mouse_rel() raises -> Tuple[Int, Int]:
     var dy = Int(external_call["vke_mouse_rel_y", c_int]())
     return (dx, dy)
 
+
+def vke_mouse_rel_drain() raises:
+    # poll + discard the relative motion (e.g. while the ESC menu is
+    # open, so resuming never snaps the camera)
+    external_call["vke_mouse_rel_poll", NoneType]()
+
 # ---- settings-menu mouse mode ----
 
 def vke_set_ui_mode(on: Int) raises:
@@ -85,6 +91,18 @@ def vke_fb_size() raises -> Tuple[Int, Int]:
     var px = vke_malloc_i32(1)
     var py = vke_malloc_i32(1)
     external_call["vke_fb_size", NoneType](px, py)
+    var w = Int(px[unsafe_offset=0])
+    var h = Int(py[unsafe_offset=0])
+    external_call["vke_free", NoneType](px)
+    external_call["vke_free", NoneType](py)
+    return (w, h)
+
+def vke_window_size() raises -> Tuple[Int, Int]:
+    # the SDL window size in logical coordinates -- where mouse coords
+    # live; may differ from the swapchain extent on HiDPI desktops
+    var px = vke_malloc_i32(1)
+    var py = vke_malloc_i32(1)
+    external_call["vke_window_size", NoneType](px, py)
     var w = Int(px[unsafe_offset=0])
     var h = Int(py[unsafe_offset=0])
     external_call["vke_free", NoneType](px)
@@ -254,3 +272,29 @@ def vke_env_int(name: String) raises -> Int:
     return Int(external_call["vke_env_int", c_int](
         n.as_c_string_span()
     ))
+
+
+def vke_env_int2(name: String) raises -> Int:
+    # comma-list variant: atoi of the substring after the first comma
+    # ("12,30" -> 30; -1 when there is no comma) -- frame-list test hooks
+    var n = name
+    return Int(external_call["vke_env_int2", c_int](
+        n.as_c_string_span()
+    ))
+
+
+# ---- persisted options (options.txt; see shim/vk_shim.c) ----
+
+def vke_config_read_int(key: String, default: Int) raises -> Int:
+    # the value stored for `key`, or `default` when options.txt has none
+    var k = key
+    return Int(external_call["vke_config_read_int", c_int](
+        k.as_c_string_span(), c_int(default)
+    ))
+
+
+def vke_config_write_int(key: String, value: Int) raises:
+    var k = key
+    external_call["vke_config_write_int", NoneType](
+        k.as_c_string_span(), c_int(value)
+    )

@@ -65,6 +65,9 @@ int   vke_mouse_lheld(void);   /* left button currently held */
 int   vke_trace_enabled(void);
 int   vke_env_flag(const char *name);   /* VKE_NO_WATER=1 style gates */
 int   vke_env_int(const char *name);    /* VKE_ONLY_CHUNK=190 style options */
+/* atoi of the substring AFTER the first comma ("12,30" -> 30; -1 when
+ * there is no comma) -- for comma-list test hooks (VKE_AUTO_ESC) */
+int   vke_env_int2(const char *name);
 
 /* ---- timing (replaces pygame.time.Clock) ---- */
 void  vke_time_poll(void);
@@ -106,6 +109,20 @@ void    vke_mesh_free(int64_t mesh);
 
 /* actual swapchain extent (drives the settings-menu layout) */
 void    vke_fb_size(int *w, int *h);
+
+/* the SDL window size in logical coordinates (mouse coords live in this
+ * space; the ratio window/framebuffer maps them onto the UI layout) */
+void    vke_window_size(int *w, int *h);
+
+/* the window's Vulkan drawable size in PIXELS (swapchain extent
+ * fallback for compositors that do not report a currentExtent) */
+void    vke_sdl_drawable_size(int *w, int *h);
+
+/* ---- persisted options (options.txt next to the game data) ----
+ * Simple "key=value" lines; used by the ESC menu so the render distance
+ * and GUI scale survive restarts (like Minecraft's options.txt). */
+int   vke_config_read_int(const char *key, int def);
+void  vke_config_write_int(const char *key, int value);
 
 /* ---- textures (replaces pygame.image + moderngl texture) ----
  * binding: 1 = texture array (tex_array_0.png)

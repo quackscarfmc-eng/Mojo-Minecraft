@@ -27,6 +27,7 @@ layout(push_constant) uniform Push {
 } push;
 
 layout(location = 0) out vec2 uv;
+layout(location = 1) out vec3 v_view_pos;
 
 void main() {
     /* local quad (0..1)^2 -> span water_area blocks -> world via model */
@@ -34,5 +35,8 @@ void main() {
     vec4 world = push.m_model * vec4(pos, 1.0);
     world.y += globals.params.x;
     uv = world.xz;                  /* world coords: per-block repeat */
-    gl_Position = globals.m_proj * globals.m_view * vec4(world.xyz, 1.0);
+    /* radial view-space distance for the fog (see chunk.frag) */
+    vec4 view_pos = globals.m_view * vec4(world.xyz, 1.0);
+    v_view_pos = view_pos.xyz;
+    gl_Position = globals.m_proj * view_pos;
 }

@@ -22,6 +22,8 @@ layout(location = 1) flat in int face_id;    /* voxel_id@0, face_id@1  */
 layout(location = 2) in vec2 uv;
 layout(location = 3) in float shading;
 layout(location = 4) in vec3 frag_world_pos;
+layout(location = 5) in vec3 v_view_pos;
+layout(location = 6) in float v_alpha;
 
 void main() {
     vec2 face_uv = uv;
@@ -37,13 +39,21 @@ void main() {
 
     //fog
     // the streamed world has no far world edge; the fog exists to hide
-    // the chunk-loading frontier, so the coefficient is recomputed from
-    // the render distance every frame (globals.fog.x, ~90% opacity at
-    // the render distance) and clamped in shader_program.update()
-    float fog_dist = gl_FragCoord.z / gl_FragCoord.w;
-    tex_col = mix(tex_col, globals.bg_color_center.rgb,
-                  (1.0 - exp2(-globals.fog.x * fog_dist * fog_dist)));
+    // the chunk-loading frontier. fog.x/fog.y are START/END distances in
+    // RADIAL view-space blocks (length(v_view_pos), not gl_FragCoord.z/w:
+    // view depth would leave the off-axis frame edges under-fogged and
+    // let chunks pop through there). shader_program.update() derives the
+    // envelope from the world's MESHED frontier every frame, so newly
+    // meshed chunks always appear strictly behind the fully-opaque band
+    // -- no visible pop-in/pop-out even while streaming lags behind a
+    // freshly raised render distance.
+    float fog_dist = length(v_view_pos);
+    float fog_f = smoothstep(globals.fog.x, globals.fog.y, fog_dist);
+    tex_col = mix(tex_col, globals.bg_color_center.rgb, fog_f);
 
     tex_col = pow(tex_col, inv_gamma);
-    fragColor = vec4(tex_col, 1.0);
+    /* alpha = the per-draw "half render" fade (see chunk.vert); the
+     * terrain pipeline is alpha-blended so chunks past the render
+     * distance cutoff dissolve into the sky instead of vanishing. */
+    fragColor = vec4(tex_col, v_alpha);
 }

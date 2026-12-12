@@ -19,7 +19,7 @@ layout(set = 0, binding = 0, std140) uniform Globals {
 
 layout(push_constant) uniform Push {
     mat4 m_model;
-    vec4 misc;              /* x: mode_id */
+    vec4 misc;              /* x: mode_id, y: per-draw fade alpha */
 } push;
 
 layout(location = 0) flat out int voxel_id;
@@ -27,6 +27,8 @@ layout(location = 1) flat out int face_id;
 layout(location = 2) out vec2 uv;
 layout(location = 3) out float shading;
 layout(location = 4) out vec3 frag_world_pos;
+layout(location = 5) out vec3 v_view_pos;
+layout(location = 6) out float v_alpha;
 
 int x, y, z;
 int ao_id;
@@ -91,5 +93,18 @@ void main() {
 
     frag_world_pos = (push.m_model * vec4(in_position, 1.0)).xyz;
 
-    gl_Position = globals.m_proj * globals.m_view * vec4(frag_world_pos, 1.0);
+    /* view-space position is passed to the fragment stage so the fog can
+     * use the true RADIAL distance: gl_FragCoord.z/w (view depth) would
+     * under-fog off-axis pixels near the frame edges, letting newly
+     * meshed chunks pop through the ramp there. */
+    vec4 view_pos = globals.m_view * vec4(frag_world_pos, 1.0);
+    v_view_pos = view_pos.xyz;
+
+    /* per-draw fade alpha ("half rendering"): chunks past the render-
+     * distance cutoff are drawn translucent (alpha slides 1 -> 0
+     * across the fade band past the cutoff) so terrain materialises and
+     * dissolves gradually behind the fog instead of popping in and out
+     * of existence at the mesh/draw boundary. Opaque chunks push 1.0. */
+    v_alpha = push.misc.y;
+    gl_Position = globals.m_proj * view_pos;
 }
