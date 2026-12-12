@@ -47,7 +47,6 @@ comptime MAX_RAY_DIST = 6
 
 # chunk
 comptime CHUNK_SIZE = 32
-comptime H_CHUNK_SIZE = CHUNK_SIZE // 2
 comptime CHUNK_AREA = CHUNK_SIZE * CHUNK_SIZE
 comptime CHUNK_VOL = CHUNK_AREA * CHUNK_SIZE
 comptime CHUNK_SHIFT = 5                       # log2(CHUNK_SIZE)
@@ -110,7 +109,6 @@ comptime RENDER_DIST_CAVE: Float64 = 256.0
 
 # player
 comptime PLAYER_SPEED = 0.005
-comptime PLAYER_ROT_SPEED = 0.003
 comptime MOUSE_SENSITIVITY = 0.002
 
 # player collision physics (added in this port -- see README):

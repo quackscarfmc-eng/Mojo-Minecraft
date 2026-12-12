@@ -17,10 +17,8 @@ from std.collections import List
 from meshes.base_mesh import BaseMesh
 from noise import NoiseState, noise2
 from settings import CLOUD_GRID, CLOUD_HEIGHT
-from vk import (
-    vke_scratch_u32, vke_mesh_create, vke_mesh_replace, vke_malloc_u8,
-    vke_free,
-)
+from mem import mem_malloc_u8, mem_free
+from vk import vke_scratch_u32, vke_mesh_create, vke_mesh_replace
 
 # worst-case mesh size: CLOUD_GRID^2 cells * 6 verts * 3 u32
 comptime CLOUD_MESH_MAX_U32 = CLOUD_GRID * CLOUD_GRID * 6 * 3
@@ -37,12 +35,12 @@ struct CloudMesh(ImplicitlyCopyable):
     def rebuild(mut self, mut state: NoiseState, center_cx: Int,
                 center_cz: Int) raises:
         # whole-layer rebuild around a new world cell center
-        var cloud_data = vke_malloc_u8(CLOUD_GRID * CLOUD_GRID)
+        var cloud_data = mem_malloc_u8(CLOUD_GRID * CLOUD_GRID)
         self.gen_clouds(state, cloud_data, center_cx, center_cz)
 
         var mesh = vke_scratch_u32(CLOUD_MESH_MAX_U32 * 4)
         var count = self.build_mesh(cloud_data, mesh)
-        vke_free(cloud_data)
+        mem_free(cloud_data)
 
         self.mesh.count = count
         if not self.created:
@@ -71,7 +69,7 @@ struct CloudMesh(ImplicitlyCopyable):
         var depth = CLOUD_GRID
         var y = CLOUD_HEIGHT
         # visited bitmap replaces Python's `visited` set
-        var visited = vke_malloc_u8(width * depth)
+        var visited = mem_malloc_u8(width * depth)
         for i in range(width * depth):
             visited[unsafe_offset=i] = 0
 
@@ -117,33 +115,24 @@ struct CloudMesh(ImplicitlyCopyable):
                     for iz in range(z_count):
                         visited[unsafe_offset=(x + ix) + width * (z + iz)] = 1
 
-                var v0x = x
-                var v1x = x + x_count
-                var v2x = x + x_count
-                var v3x = x
-                var v1z = z + z_count
-                var v2z = z
-                var v3z = z + z_count
-
-                # for vertex in (v0, v1, v2, v0, v3, v1):
+                # emit the quad as vertices (v0, v1, v2, v0, v3, v1):
+                #   v0 = (x, z)            v1 = (x+x_count, z+z_count)
+                #   v2 = (x+x_count, z)     v3 = (x, z+z_count)
+                var jx = [
+                    x, x + x_count, x + x_count,
+                    x, x, x + x_count,
+                ]
+                var jz = [
+                    z, z + z_count, z,
+                    z, z + z_count, z + z_count,
+                ]
                 for j in range(6):
-                    var vx = v0x  # j = 0 and j = 3
-                    var vz = z
-                    if j == 1 or j == 5:
-                        vx = v1x
-                        vz = v1z
-                    elif j == 2:
-                        vx = v2x
-                        vz = v2z
-                    elif j == 4:
-                        vx = v3x
-                        vz = v3z
-                    mesh[unsafe_offset=index] = UInt32(vx)
+                    mesh[unsafe_offset=index] = UInt32(jx[j])
                     mesh[unsafe_offset=index + 1] = UInt32(y)
-                    mesh[unsafe_offset=index + 2] = UInt32(vz)
+                    mesh[unsafe_offset=index + 2] = UInt32(jz[j])
                     index += 3
 
-        vke_free(visited)
+        mem_free(visited)
         return index // 3
 
     def render(self) raises:

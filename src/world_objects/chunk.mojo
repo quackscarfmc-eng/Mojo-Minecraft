@@ -18,9 +18,10 @@ from camera import Camera
 from settings import CHUNK_SIZE, CHUNK_VOL
 from worldgrid import MeshNeighborhood, ChunkRec
 from meshes.chunk_mesh_builder import build_chunk_mesh
+from mem import mem_free
 from vk import (
     vke_scratch_u32, vke_scratch_f32, vke_mesh_create, vke_mesh_replace,
-    vke_mesh_free, vke_push_model, vke_push_misc, vke_free_u32, vke_mesh_draw,
+    vke_mesh_free, vke_push_model, vke_push_misc, vke_mesh_draw,
 )
 
 
@@ -74,7 +75,7 @@ def rec_build_mesh(mut rec: ChunkRec, nh: MeshNeighborhood, cy: Int,
     else:
         rec.surf_count = s_count
         rec.cave_count = c_count
-    vke_free_u32(cave_data)
+    mem_free(cave_data)
     if rec.surf_count != 0 or rec.cave_count != 0:
         rec.is_empty = False
 

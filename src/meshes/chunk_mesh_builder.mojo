@@ -21,7 +21,8 @@ from settings import (
 )
 from terrain_gen import CAVE_TOP_MARGIN
 from worldgrid import MeshNeighborhood
-from vk import vke_scratch_u32, vke_malloc_u32, vke_free_u32, vke_malloc_u8, vke_free
+from mem import mem_malloc_u8, mem_malloc_u32, mem_free
+from vk import vke_scratch_u32
 
 # worst-case vertex words per chunk (like the original's
 # np.empty(CHUNK_VOL * 18, dtype='uint32'))
@@ -40,35 +41,15 @@ comptime OUT_OF_WORLD = 255
 def pack_data(x: Int, y: Int, z: Int, voxel_id: Int, face_id: Int,
               ao_id: Int, flip_id: Int) -> UInt32:
     # x: 6bit  y: 6bit  z: 6bit  voxel_id: 8bit  face_id: 3bit  ao_id: 2bit
-    # flip_id: 1bit
-    var a = UInt32(x)
-    var b = UInt32(y)
-    var c = UInt32(z)
-    var d = UInt32(voxel_id)
-    var e = UInt32(face_id)
-    var f = UInt32(ao_id)
-    var g = UInt32(flip_id)
-
-    var b_bit = UInt32(6)
-    var c_bit = UInt32(6)
-    var d_bit = UInt32(8)
-    var e_bit = UInt32(3)
-    var f_bit = UInt32(2)
-    var g_bit = UInt32(1)
-    var fg_bit = f_bit + g_bit
-    var efg_bit = e_bit + fg_bit
-    var defg_bit = d_bit + efg_bit
-    var cdefg_bit = c_bit + defg_bit
-    var bcdefg_bit = b_bit + cdefg_bit
-
+    # flip_id: 1bit -- MSB-to-LSB shifts 26 / 20 / 14 / 6 / 3 / 1 / 0
     return (
-        (a << bcdefg_bit)
-        | (b << cdefg_bit)
-        | (c << defg_bit)
-        | (d << efg_bit)
-        | (e << fg_bit)
-        | (f << g_bit)
-        | g
+        (UInt32(x) << 26)
+        | (UInt32(y) << 20)
+        | (UInt32(z) << 14)
+        | (UInt32(voxel_id) << 6)
+        | (UInt32(face_id) << 3)
+        | (UInt32(ao_id) << 1)
+        | UInt32(flip_id)
     )
 
 
@@ -157,8 +138,8 @@ def build_chunk_mesh(nh: MeshNeighborhood, cy: Int) raises \
     # The surface stream meshes into the shared scratch; the cave stream
     # gets its own worst-case buffer so the scratch pointer stays stable.
     var vertex_data = vke_scratch_u32(MAX_CHUNK_VERTEX_BYTES)
-    var cave_data = vke_malloc_u32(MAX_CHUNK_VERTEX_U32)
-    var pad = vke_malloc_u8(PAD_VOL)
+    var cave_data = mem_malloc_u32(MAX_CHUNK_VERTEX_U32)
+    var pad = mem_malloc_u8(PAD_VOL)
 
     var cx0 = Int(nh.cx0)
     var cz0 = Int(nh.cz0)
@@ -433,6 +414,6 @@ def build_chunk_mesh(nh: MeshNeighborhood, cy: Int) raises \
                         else:
                             cave_index = add_data6(cave_data, cave_index, v0, v2, v1, v0, v3, v2)
 
-    vke_free(pad)
+    mem_free(pad)
     # cave_data is uploaded by the caller before it is freed
     return (index, cave_index, cave_data)

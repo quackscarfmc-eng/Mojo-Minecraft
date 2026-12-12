@@ -21,11 +21,14 @@
 # (see chunk_mesh_builder.mojo).
 
 from std.sys import size_of
-from std.ffi import external_call, c_size_t
 
 from glm import Vec3, vec3
 from settings import (
     CHUNK_SIZE, CHUNK_AREA, CHUNK_VOL, CHUNK_SHIFT, CHUNK_MASK, WORLD_H,
+)
+from mem import (
+    mem_malloc_u8, mem_malloc_i32, mem_malloc_i64, mem_malloc_ptrs,
+    mem_free, mem_zero_bytes,
 )
 from vk import vke_mesh_free
 
@@ -40,41 +43,6 @@ comptime GRID_COLS_INIT = 256
 # key packing range: coordinates in [-2^20, 2^20) chunks (32M blocks)
 comptime KEY_BIAS = 1 << 20
 comptime KEY_SPAN = 1 << 21
-
-
-def _malloc_bytes(n: Int) raises -> Pointer[UInt8, MutUntrackedOrigin]:
-    return external_call["malloc", Pointer[UInt8, MutUntrackedOrigin]](
-        c_size_t(n)
-    )
-
-
-def _malloc_i64(n: Int) raises -> Pointer[Int64, MutUntrackedOrigin]:
-    return external_call["malloc", Pointer[Int64, MutUntrackedOrigin]](
-        c_size_t(n * 8)
-    )
-
-
-def _malloc_i32(n: Int) raises -> Pointer[Int32, MutUntrackedOrigin]:
-    return external_call["malloc", Pointer[Int32, MutUntrackedOrigin]](
-        c_size_t(n * 4)
-    )
-
-
-def _malloc_ptrs(n: Int) raises -> Pointer[
-    Pointer[UInt8, MutUntrackedOrigin], MutUntrackedOrigin
-]:
-    return external_call[
-        "malloc", Pointer[Pointer[UInt8, MutUntrackedOrigin],
-                          MutUntrackedOrigin]
-    ](c_size_t(n * 8))
-
-
-def _zero_bytes(p: Pointer[UInt8, MutUntrackedOrigin], n: Int) raises:
-    # void* memset -- freshly malloc'd column buffers MUST be zeroed:
-    # generation only fills voxels up to each column's surface, and air
-    # above it must read as 0 (malloc reuse would otherwise surface stale
-    # bytes as phantom solid blocks)
-    _ = external_call["memset", c_size_t](p, 0, c_size_t(n))
 
 
 def pack_key(cx: Int, cz: Int) -> Int64:
@@ -120,12 +88,38 @@ struct ChunkColumn(ImplicitlyCopyable):
         self.stored_chunks = 0
         self.gen_mask = 0
         self.meshed = False
-        self.voxels = _malloc_bytes(1)
-        self.heights = _malloc_i32(1)
-        self.recs = external_call[
-            "malloc", Pointer[ChunkRec, MutUntrackedOrigin]
-        ](c_size_t(size_of[ChunkRec]()))
-        # sentinel allocation; grid_place overwrites all of them
+        self.voxels = mem_malloc_u8(1)
+        self.heights = mem_malloc_i32(1)
+        self.recs = mem_malloc_u8(
+            size_of[ChunkRec]()
+        ).unsafe_bitcast[ChunkRec]()
+        # 1-byte sentinel buffers: this constructor only produces the
+        # PARKED (resource-free) slot shape used by _free_column; a live
+        # column comes from column_alloc below
+
+
+def column_alloc(cx: Int, cz: Int) raises -> ChunkColumn:
+    # a live, fully-initialized column for (cx, cz): real voxel /
+    # heights / chunk-record buffers, voxels + records zeroed (air above
+    # the surface is implicit, and all mesh handles start at 0 = none).
+    # terrain_gen.generate_column fills the voxels and heights.
+    var col = ChunkColumn()          # sentinels immediately replaced
+    mem_free(col.voxels)
+    mem_free(col.heights)
+    mem_free(col.recs)
+    col.cx = Int32(cx)
+    col.cz = Int32(cz)
+    col.voxels = mem_malloc_u8(COL_MAX_BYTES)
+    col.heights = mem_malloc_i32(CHUNK_AREA)
+    col.recs = mem_malloc_u8(
+        size_of[ChunkRec]() * COL_CHUNKS
+    ).unsafe_bitcast[ChunkRec]()
+    mem_zero_bytes(col.voxels, COL_MAX_BYTES)
+    mem_zero_bytes(
+        col.recs.unsafe_bitcast[UInt8](),
+        size_of[ChunkRec]() * COL_CHUNKS,
+    )
+    return col
 
 
 struct WorldGrid(ImplicitlyCopyable):
@@ -145,49 +139,77 @@ struct WorldGrid(ImplicitlyCopyable):
     def __init__(out self) raises:
         self.hcap = GRID_HASH_INIT
         self.hcount = 0
-        self.keys = _malloc_i64(self.hcap)
-        self.vals = _malloc_i32(self.hcap)
+        self.keys = mem_malloc_i64(self.hcap)
+        self.vals = mem_malloc_i32(self.hcap)
         for i in range(self.hcap):
             self.keys[unsafe_offset=i] = 0
         self.col_cap = GRID_COLS_INIT
         self.col_count = 0
-        self.cols = external_call[
-            "malloc", Pointer[ChunkColumn, MutUntrackedOrigin]
-        ](c_size_t(size_of[ChunkColumn]() * self.col_cap))
+        self.cols = mem_malloc_u8(
+            size_of[ChunkColumn]() * self.col_cap
+        ).unsafe_bitcast[ChunkColumn]()
         self.free_cap = GRID_COLS_INIT
         self.free_len = 0
-        self.free_slots = _malloc_i32(self.free_cap)
+        self.free_slots = mem_malloc_i32(self.free_cap)
 
 
 # ---- pool growth helpers (all structs here are trivially copyable, so
 # element-wise bitwise stores are safe; byte blobs go through FFI memcpy)
 
+def ring_len(r: Int) -> Int:
+    # cells in Chebyshev ring r around a center (ring 0: the center cell)
+    if r == 0:
+        return 1
+    return 8 * r
+
+
+def ring_cell(r: Int, k: Int) -> Tuple[Int, Int]:
+    # The k-th cell (dx, dz) of Chebyshev ring r -- the cells with
+    # max(|dx|, |dz|) == r -- in the exact order the streaming loops
+    # used to visit them with a triple-nested scan (dz outer -r..r,
+    # dx inner -r..r, interior cells skipped). First-match-wins searches
+    # (find_spawn) rely on that order, so it is part of the contract.
+    #   k in [0, 2r+1)      -> top edge     (dx = k-r, dz = -r)
+    #   k in [2r+1, 6r-1)    -> side edges   (dx = +-r, dz = -r+1 .. r-1)
+    #   k in [6r-1, 8r)      -> bottom edge  (dx = k-6r+1-r, dz = +r)
+    if r == 0:
+        return (0, 0)
+    if k < 2 * r + 1:
+        return (k - r, -r)
+    if k < 6 * r - 1:
+        var j = k - (2 * r + 1)
+        var dx = -r if (j % 2 == 0) else r
+        return (dx, -r + 1 + j // 2)
+    var j = k - (6 * r - 1)
+    return (j - r, r)
+
+
 def _grow_cols(mut g: WorldGrid) raises:
     var ncap = g.col_cap * 2
-    var ncu = external_call[
-        "malloc", Pointer[ChunkColumn, MutUntrackedOrigin]
-    ](c_size_t(size_of[ChunkColumn]() * ncap))
+    var ncu = mem_malloc_u8(
+        size_of[ChunkColumn]() * ncap
+    ).unsafe_bitcast[ChunkColumn]()
     for i in range(g.col_count):
         ncu[unsafe_offset=i] = g.cols[unsafe_offset=i]
-    external_call["free", NoneType](g.cols)
+    mem_free(g.cols)
     g.cols = ncu
     g.col_cap = ncap
 
 
 def _grow_free(mut g: WorldGrid) raises:
     var ncap = g.free_cap * 2
-    var nf = _malloc_i32(ncap)
+    var nf = mem_malloc_i32(ncap)
     for i in range(g.free_len):
         nf[unsafe_offset=i] = g.free_slots[unsafe_offset=i]
-    external_call["free", NoneType](g.free_slots)
+    mem_free(g.free_slots)
     g.free_slots = nf
     g.free_cap = ncap
 
 
 def _hash_grow(mut g: WorldGrid) raises:
     var ncap = g.hcap * 2
-    var nkeys = _malloc_i64(ncap)
-    var nvals = _malloc_i32(ncap)
+    var nkeys = mem_malloc_i64(ncap)
+    var nvals = mem_malloc_i32(ncap)
     for i in range(ncap):
         nkeys[unsafe_offset=i] = 0
     for i in range(g.hcap):
@@ -202,8 +224,8 @@ def _hash_grow(mut g: WorldGrid) raises:
                     j = 0
             nkeys[unsafe_offset=j] = k
             nvals[unsafe_offset=j] = g.vals[unsafe_offset=i]
-    external_call["free", NoneType](g.keys)
-    external_call["free", NoneType](g.vals)
+    mem_free(g.keys)
+    mem_free(g.vals)
     g.keys = nkeys
     g.vals = nvals
     g.hcap = ncap
@@ -315,16 +337,16 @@ def _free_column(g: WorldGrid, slot: Int) raises:
             vke_mesh_free(rec.surf_handle)
         if rec.cave_handle != 0:
             vke_mesh_free(rec.cave_handle)
-    external_call["free", NoneType](col.voxels)
-    external_call["free", NoneType](col.heights)
-    external_call["free", NoneType](col.recs)
+    mem_free(col.voxels)
+    mem_free(col.heights)
+    mem_free(col.recs)
     var dead = ChunkColumn()
     dead.used = False
     # do NOT reuse the sentinel buffers: close them so the slot holds no
     # resources while parked on the free list
-    external_call["free", NoneType](dead.voxels)
-    external_call["free", NoneType](dead.heights)
-    external_call["free", NoneType](dead.recs)
+    mem_free(dead.voxels)
+    mem_free(dead.heights)
+    mem_free(dead.recs)
     g.cols[unsafe_offset=slot] = dead
 
 
@@ -390,8 +412,9 @@ def grid_fill_neighborhood(g: WorldGrid, mut nh: MeshNeighborhood,
     nh.cx0 = Int32(cx)
     nh.cz0 = Int32(cz)
     var center = grid_get(g, cx, cz)
-    if center >= 0:
-        nh.heights = g.cols[unsafe_offset=center].heights
+    if center < 0:
+        return    # neighborhood center must exist (every caller checks)
+    nh.heights = g.cols[unsafe_offset=center].heights
     for dz in range(-1, 2):
         for dx in range(-1, 2):
             var i = (dx + 1) + 3 * (dz + 1)
@@ -402,6 +425,3 @@ def grid_fill_neighborhood(g: WorldGrid, mut nh: MeshNeighborhood,
                 nh.stored[unsafe_offset=i] = col.stored_chunks
             else:
                 nh.stored[unsafe_offset=i] = -1
-    # keep the unused center height pointer defined for missing centers
-    if center < 0:
-        nh.heights = g.cols[unsafe_offset=0].heights

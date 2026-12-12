@@ -34,10 +34,11 @@ from std.math import floor, max, min
 from settings import (
     RENDER_DIST_CHUNKS_MIN, RENDER_DIST_CHUNKS_MAX,
 )
+from mem import mem_malloc_f32
 from vk import (
-    vke_malloc_f32, vke_mesh_create_f32, vke_mesh_replace_f32_unsync,
+    vke_mesh_create_f32, vke_mesh_replace_f32_unsync,
     vke_mesh_draw, vke_fb_size, vke_window_size, vke_pipeline_bind,
-    vke_push_misc, vke_env_flag, vke_env_int, vke_config_read_int,
+    vke_push_misc, vke_env_int, vke_config_read_int,
     VKE_EVT_LCLICK,
 )
 
@@ -125,7 +126,7 @@ struct UIState(ImplicitlyCopyable):
         self.pipe = 0
         self.mesh = 0
         self.vert_count = 0
-        self.verts = vke_malloc_f32(UI_SCRATCH_FLOATS)
+        self.verts = mem_malloc_f32(UI_SCRATCH_FLOATS)
         var (w, h) = vke_fb_size()
         self.fb_w = w
         self.fb_h = h

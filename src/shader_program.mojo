@@ -4,7 +4,8 @@
 # built from SPIR-V (shaders/spv/<name>.vert.spv + .frag.spv, produced
 # by build.sh from shaders/*.vert / shaders/*.frag).
 #
-# Uniform handling (the original's set_uniforms_on_init + update):
+# Uniform handling (the original's set_uniforms_on_init folded into
+# update -- everything is dynamic and written every frame):
 #   m_proj, m_view, bg_color, water_line, water_area, center,
 #   cloud_scale, u_time, fog  ->  Globals UBO (written every frame)
 #   m_model, mode_id          ->  push constants (written per draw call)
@@ -81,12 +82,6 @@ struct Pipelines(ImplicitlyCopyable):
             or self.clouds == 0 or self.ui == 0:
             print("vke: pipeline creation failed (run build.sh first: shaders/spv/*.spv)")
         self.fog_end_cur = 0.0
-        self.set_uniforms_on_init()
-
-    def set_uniforms_on_init(self) raises:
-        # static values are stored and re-written by update() together with
-        # the per-frame matrices; see update()
-        pass
 
     def update(mut self, cam: Camera, time_secs: Float64,
                render_dist_blocks: Float64, cap_blocks: Float64,

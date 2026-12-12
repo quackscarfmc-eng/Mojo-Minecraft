@@ -19,9 +19,6 @@ def vec3(x: Float32, y: Float32, z: Float32) -> Vec3:
 def ivec3(x: Int, y: Int, z: Int) -> IVec3:
     return IVec3(Int32(x), Int32(y), Int32(z), Int32(0))
 
-def splat3(x: Float32) -> Vec3:
-    return Vec3(x, x, x, x)  # 4th lane padded, never read
-
 def dot3(a: Vec3, b: Vec3) -> Float32:
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 
@@ -68,13 +65,6 @@ def sign_f64(x: Float64) -> Float64:
     if x < 0.0:
         return -1.0
     return 0.0
-
-# Python modulo: always non-negative for b > 0 (C-style % differs on a < 0)
-def pymod(a: Int, b: Int) -> Int:
-    var r = a % b
-    if r < 0:
-        r += b
-    return r
 
 # ---- matrices ----
 

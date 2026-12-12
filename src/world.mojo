@@ -30,8 +30,6 @@
 # only the affected chunk meshes (plus boundary neighbors).
 
 from std.math import floor
-from std.sys import size_of
-from std.ffi import external_call, c_size_t
 
 from glm import IVec3
 from noise import NoiseState
@@ -41,9 +39,9 @@ from terrain_gen import (
 )
 from voxel_handler import VoxelHandler, ray_cast
 from worldgrid import (
-    WorldGrid, ChunkColumn, ChunkRec, MeshNeighborhood, grid_get, grid_place,
+    WorldGrid, MeshNeighborhood, grid_get, grid_place,
     grid_remove, grid_voxel_id, grid_is_solid, grid_fill_neighborhood,
-    COL_CHUNKS, COL_MAX_BYTES, _malloc_i32, _zero_bytes,
+    COL_CHUNKS, COL_MAX_BYTES, ring_len, ring_cell, column_alloc,
 )
 from world_objects.chunk import rec_build_mesh, rec_render, rec_reset
 from settings import (
@@ -54,10 +52,11 @@ from settings import (
     RENDER_DIST_CAVE, GEN_BUDGET_MS, MESH_BUDGET_MS, UNLOAD_PER_FRAME,
     SEED_DEFAULT, DIRT,
 )
-from vk import (
-    vke_malloc_u8, vke_malloc_i32, vke_malloc_f32, vke_env_flag,
-    vke_env_int, vke_time_ns,
+from mem import (
+    mem_malloc_u8, mem_malloc_i32, mem_malloc_f32, mem_malloc_ptrs,
+    mem_free, mem_zero_bytes, mem_copy_bytes,
 )
+from vk import vke_env_int, vke_time_ns
 
 def _ms_since(t0: Int) raises -> Float64:
     return Float64(vke_time_ns() - t0) / 1_000_000.0
@@ -100,11 +99,8 @@ struct World:
     def __init__(out self) raises:
         self.grid = WorldGrid()
         self.voxel_handler = VoxelHandler()
-        self.nh_scratch_ptrs = external_call[
-            "malloc",
-            Pointer[Pointer[UInt8, MutUntrackedOrigin], MutUntrackedOrigin],
-        ](c_size_t(9 * 8))
-        self.nh_scratch_stored = _malloc_i32(9)
+        self.nh_scratch_ptrs = mem_malloc_ptrs(9)
+        self.nh_scratch_stored = mem_malloc_i32(9)
         self.gen_stats = GenStats()
         self.gen_ms = 0
         self.mesh_ms = 0
@@ -179,30 +175,13 @@ struct World:
 
     def generate_column_at(mut self, cx: Int, cz: Int) raises:
         # generate one chunk column into fresh buffers and insert it
-        var col = ChunkColumn()
-        external_call["free", NoneType](col.voxels)
-        external_call["free", NoneType](col.heights)
-        external_call["free", NoneType](col.recs)
-        col.cx = Int32(cx)
-        col.cz = Int32(cz)
-        col.voxels = vke_malloc_u8(COL_MAX_BYTES)
-        col.heights = vke_malloc_i32(CHUNK_AREA)
-        col.recs = external_call[
-            "malloc", Pointer[ChunkRec, MutUntrackedOrigin]
-        ](c_size_t(size_of[ChunkRec]() * COL_CHUNKS))
-        # zero the voxel buffer (air above the surface is implicit) and
-        # the record array (all handles 0 / empty)
-        _zero_bytes(col.voxels, COL_MAX_BYTES)
-        var rb = col.recs.unsafe_bitcast[UInt8]()
-        for i in range(size_of[ChunkRec]() * COL_CHUNKS):
-            rb[unsafe_offset=i] = 0
-
-        var lattice = vke_malloc_f32(CAVE_LATTICE_VOL)
+        var col = column_alloc(cx, cz)
+        var lattice = mem_malloc_f32(CAVE_LATTICE_VOL)
         var mask = generate_column(
             self.gen_state, col, col.heights, lattice, self.seed,
             self.gen_stats
         )
-        external_call["free", NoneType](lattice)
+        mem_free(lattice)
 
         # create the chunk records (empty until meshed)
         for cy in range(COL_CHUNKS):
@@ -247,15 +226,13 @@ struct World:
         var pcz = Int(floor(Float64(cam.position[2]) / CHUNK_SIZE))
         var load_r = self.mesh_radius_chunks() + LOAD_MARGIN_CHUNKS
         for r in range(0, load_r + 1):
-            for dz in range(-r, r + 1):
-                for dx in range(-r, r + 1):
-                    if max(abs(dx), abs(dz)) != r:
-                        continue
-                    if grid_get(self.grid, pcx + dx, pcz + dz) < 0:
-                        self.generate_column_at(pcx + dx, pcz + dz)
-                        self.stream_cols_gen += 1
-                        if _ms_since(t0) >= budget_ms:
-                            return False
+            for k in range(ring_len(r)):
+                var (dx, dz) = ring_cell(r, k)
+                if grid_get(self.grid, pcx + dx, pcz + dz) < 0:
+                    self.generate_column_at(pcx + dx, pcz + dz)
+                    self.stream_cols_gen += 1
+                    if _ms_since(t0) >= budget_ms:
+                        return False
         return True
 
     def _mesh_rings(mut self, cam: Camera, budget_ms: Float64) raises -> Bool:
@@ -267,30 +244,28 @@ struct World:
         var pcz = Int(floor(Float64(cam.position[2]) / CHUNK_SIZE))
         var rd = self.mesh_radius_chunks()
         for r in range(0, rd + 1):
-            for dz in range(-r, r + 1):
-                for dx in range(-r, r + 1):
-                    if max(abs(dx), abs(dz)) != r:
-                        continue
-                    var cx = pcx + dx
-                    var cz = pcz + dz
-                    var slot = grid_get(self.grid, cx, cz)
-                    if slot < 0:
-                        continue
-                    var col = self.grid.cols[unsafe_offset=slot]
-                    if col.meshed:
-                        continue
-                    # full 8-neighborhood required (border voxels + AO)
-                    var ok = True
-                    for nz in range(-1, 2):
-                        for nx in range(-1, 2):
-                            if grid_get(self.grid, cx + nx, cz + nz) < 0:
-                                ok = False
-                    if not ok:
-                        continue
-                    self.mesh_column(cx, cz, True)
-                    self.stream_chunks_meshed += 1
-                    if _ms_since(t0) >= budget_ms:
-                        return False
+            for k in range(ring_len(r)):
+                var (dx, dz) = ring_cell(r, k)
+                var cx = pcx + dx
+                var cz = pcz + dz
+                var slot = grid_get(self.grid, cx, cz)
+                if slot < 0:
+                    continue
+                var col = self.grid.cols[unsafe_offset=slot]
+                if col.meshed:
+                    continue
+                # full 8-neighborhood required (border voxels + AO)
+                var ok = True
+                for nz in range(-1, 2):
+                    for nx in range(-1, 2):
+                        if grid_get(self.grid, cx + nx, cz + nz) < 0:
+                            ok = False
+                if not ok:
+                    continue
+                self.mesh_column(cx, cz, True)
+                self.stream_chunks_meshed += 1
+                if _ms_since(t0) >= budget_ms:
+                    return False
         return True
 
     def _unload_rings(mut self, cam: Camera) raises:
@@ -337,23 +312,19 @@ struct World:
         var rd = self.mesh_radius_chunks()
         var built = rd
         var hole = False
-        for r in range(0, rd + 1):
-            if hole:
-                break
-            for dz in range(-r, r + 1):
-                if hole:
+        var r = 0
+        while r <= rd and not hole:
+            for k in range(ring_len(r)):
+                var (dx, dz) = ring_cell(r, k)
+                var slot = grid_get(self.grid, pcx + dx, pcz + dz)
+                var ok = False
+                if slot >= 0:
+                    ok = self.grid.cols[unsafe_offset=slot].meshed
+                if not ok:
+                    built = r - 1
+                    hole = True
                     break
-                for dx in range(-r, r + 1):
-                    if max(abs(dx), abs(dz)) != r:
-                        continue
-                    var slot = grid_get(self.grid, pcx + dx, pcz + dz)
-                    var ok = False
-                    if slot >= 0:
-                        ok = self.grid.cols[unsafe_offset=slot].meshed
-                    if not ok:
-                        built = r - 1
-                        hole = True
-                        break
+            r += 1
         if built < 0:
             built = 0
         self.built_radius_chunks = built
@@ -399,18 +370,14 @@ struct World:
         var mesh_r = self.preload_mesh_r()
         var load_r = mesh_r + 1
         for r in range(0, load_r + 1):
-            for dz in range(-r, r + 1):
-                for dx in range(-r, r + 1):
-                    if max(abs(dx), abs(dz)) != r:
-                        continue
-                    if grid_get(self.grid, cx + dx, cz + dz) < 0:
-                        self.generate_column_at(cx + dx, cz + dz)
+            for k in range(ring_len(r)):
+                var (dx, dz) = ring_cell(r, k)
+                if grid_get(self.grid, cx + dx, cz + dz) < 0:
+                    self.generate_column_at(cx + dx, cz + dz)
         for r in range(0, mesh_r + 1):
-            for dz in range(-r, r + 1):
-                for dx in range(-r, r + 1):
-                    if max(abs(dx), abs(dz)) != r:
-                        continue
-                    self.mesh_column(cx + dx, cz + dz, True)
+            for k in range(ring_len(r)):
+                var (dx, dz) = ring_cell(r, k)
+                self.mesh_column(cx + dx, cz + dz, True)
 
     # ---- rendering ----
 
@@ -443,9 +410,11 @@ struct World:
     # ---- voxel edits ----
 
     def grow_column(mut self, cx: Int, cz: Int, min_chunks: Int) raises:
-        # grow a column's voxel storage upward (player built above the
-        # natural surface headroom); neighbors' boundary meshes are
-        # refreshed because their border reads changed
+        # grow a column's voxel storage upward (the player built above
+        # the natural surface headroom). Storage-only: the freshly grown
+        # range reads as implicit air, so no neighbor's border faces can
+        # change here -- set_voxel's _rebuild_chunk_mesh/_rebuild_boundary
+        # refresh whatever meshes the actual voxel write affects.
         var mc = min_chunks
         var slot = grid_get(self.grid, cx, cz)
         if slot < 0:
@@ -455,23 +424,13 @@ struct World:
             return
         if mc > COL_CHUNKS:
             mc = COL_CHUNKS
-        var new_vox = vke_malloc_u8(COL_MAX_BYTES)
-        _zero_bytes(new_vox, COL_MAX_BYTES)
+        var new_vox = mem_malloc_u8(COL_MAX_BYTES)
+        mem_zero_bytes(new_vox, COL_MAX_BYTES)
         var old_bytes = Int(col.stored_chunks) * CHUNK_VOL
-        var _r = external_call["memcpy", c_size_t](
-            new_vox, col.voxels, c_size_t(old_bytes)
-        )
-        external_call["free", NoneType](col.voxels)
+        mem_copy_bytes(new_vox, col.voxels, old_bytes)
+        mem_free(col.voxels)
         self.grid.cols[unsafe_offset=slot].voxels = new_vox
         self.grid.cols[unsafe_offset=slot].stored_chunks = Int32(mc)
-        # mark the column (and its 4 side neighbors) for a rebuild pass:
-        # simplest correct behavior is to remesh the affected columns
-        # right away
-        self.mesh_column(cx, cz, True)
-        self.mesh_column(cx + 1, cz, True)
-        self.mesh_column(cx - 1, cz, True)
-        self.mesh_column(cx, cz + 1, True)
-        self.mesh_column(cx, cz - 1, True)
 
     def _rebuild_chunk_mesh(self, cx: Int, cy: Int, cz: Int) raises:
         var slot = grid_get(self.grid, cx, cz)

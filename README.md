@@ -200,11 +200,13 @@ Keeping it smooth and playable at that scale:
   generated in one pass sharing the height field and the cave lattice.
 * **Padded-neighborhood mesher** (`src/meshes/chunk_mesh_builder.mojo`) —
   each chunk's 34^3 neighborhood is copied once and all neighbor/AO taps
-  become flat array reads (no divisions, no cross-chunk math). Verified
-  **bit-identical** to the 1:1-ported mesher over the whole world by
-  `tools/mesh_equivalence_test.mojo` (compares the sorted vertex
-  multisets of every non-empty chunk; the two meshers visit voxels in a
-  different order, which is irrelevant to rendering).
+  become flat array reads (no divisions, no cross-chunk math). It was
+  verified **bit-identical** to the 1:1-ported mesher over the whole
+  world (sorted vertex multisets of every non-empty chunk; the two
+  meshers visit voxels in a different order, which is irrelevant to
+  rendering). The equivalence tool from that verification targeted the
+  pre-streaming fixed world and was removed with it; the live regression
+  harness is `VKE_STREAM_TEST=1` (see REFACTORING.md).
 * **Surface/cave mesh split** — every chunk emits TWO vertex streams:
   the *surface* stream (faces whose air cell is at/above the carve
   ceiling — terrain skin, cliffs, canopies) and the *cave* stream
@@ -817,20 +819,22 @@ installed by `./build.sh`).
 * `VKE_DEBUG_DRAW=1` — shim-side trace of every pipeline bind and mesh
   draw (or skip reason); `VKE_UI_FIRST=1` — draw the settings menu
   before the world instead of last (UI isolation aid).
-* `VKE_BENCH=1` — headless world-build benchmark (no window, no GPU):
-  builds terrain + all chunk meshes and prints timings, world statistics
-  and draw-load bounds, then exits.
 * `VKE_VALIDATION=1` — enable the Khronos validation layer.
 
-## Tools added with the extreme-scale update
+## Tests and benchmarks
 
-* `tools/mesh_equivalence_test.mojo` — regression tripwire for the
-  padded-neighborhood mesher: rebuilds the whole world and compares, for
-  every non-empty chunk, the sorted vertex multiset of the new mesher
-  (surface + cave streams combined) against the original 1:1-ported
-  mesher recovered from git history. Run it with the same link line as
-  the game (`mojo build tools/mesh_equivalence_test.mojo -I src
-  -Xlinker build/vk_shim.o ... -o build/meshtest`).
+* `VKE_STREAM_TEST=1` — headless integration test (the live regression
+  tripwire): preloads the streamed world, checks grid lookups and
+  regeneration determinism, walks 1,560 blocks under the streaming
+  budgets, and ray-casts a remove/add voxel edit. Prints PASS/FAIL per
+  check and exits nonzero on failure.
+* `VKE_BENCH=1` — headless world-build benchmark (no window, no GPU):
+  builds terrain + all chunk meshes and prints timings, world statistics
+  and draw-load bounds, then exits. Both modes live in
+  `src/headless.mojo`.
+  (The old `tools/mesh_equivalence_test.mojo` verified the mesher
+  against the pre-streaming fixed world; it stopped compiling with the
+  infinite-world rewrite and was removed.)
 
 ## Credits
 

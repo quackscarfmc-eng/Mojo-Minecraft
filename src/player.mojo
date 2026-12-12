@@ -82,6 +82,56 @@ def column_surface(grid: WorldGrid, tx: Int, tz: Int) -> Int:
     return -1
 
 
+def _axis_collides(grid: WorldGrid, axis: Int, px: Float64, py: Float64,
+                   pz: Float64, trial: Float64) -> Bool:
+    # box_collides with `trial` substituted for the moving axis coordinate
+    # (axis 0 = x, 2 = z)
+    var bx = px
+    var bz = pz
+    if axis == 0:
+        bx = trial
+    else:
+        bz = trial
+    return box_collides(grid, bx, py, bz)
+
+
+def sweep_axis(grid: WorldGrid, axis: Int, px: Float64, py: Float64,
+               pz: Float64, d: Float64) raises -> Float64:
+    # sweep the player AABB along ONE horizontal axis (axis 0 = x,
+    # axis 2 = z) by d and return the new coordinate for that axis:
+    #   * take the move when the target spot is collision-free;
+    #   * otherwise clamp flush against the face of the first entered
+    #     cell -- but only accept the clamp if the clamped spot is
+    #     ITSELF collision-free. Without that guard the clamps could
+    #     drop the box into a solid cell when the blocking cell was
+    #     diagonal to the movement (corner pits) -- the player then sat
+    #     inside blocks, and the next clamps teleported it straight
+    #     through walls.
+    #   * epsilon threshold: yaw trig can leave ~1e-16 noise in the
+    #     wish vector, which must not trigger collision repositioning.
+    var cur = px if axis == 0 else pz
+    if abs(d) <= 1e-9:
+        return cur
+    var nx = cur + d
+    if not _axis_collides(grid, axis, px, py, pz, nx):
+        return nx
+    var flush = cur
+    if d > 0.0:
+        # clamp against the entered cell's left face
+        var c = floor(nx + PLAYER_HW)
+        var f = Float64(c) - PLAYER_HW - PHYS_SKIN
+        if f > cur:
+            flush = f
+    else:
+        var c = floor(nx - PLAYER_HW)
+        var f = Float64(c) + 1.0 + PLAYER_HW + PHYS_SKIN
+        if f < cur:
+            flush = f
+    if flush != cur and not _axis_collides(grid, axis, px, py, pz, flush):
+        return flush
+    return cur
+
+
 struct Player(ImplicitlyCopyable):
     var cam: Camera
     # -- collision physics (added in this port) --
@@ -285,16 +335,9 @@ struct Player(ImplicitlyCopyable):
             self.vel_y = -MAX_FALL_SPEED
 
         # ---- per-axis AABB resolution: X, then Z, then Y ----
-        # (epsilon threshold: yaw trig can leave ~1e-16 noise in the wish
-        # vector, which must not trigger collision repositioning)
-        #
-        # INVARIANT: the box must be collision-free after every axis step.
-        # The flush (wall-clamped) position is only accepted if it is
-        # itself collision-free; otherwise the axis keeps its old (free)
-        # coordinate. Without this guard the clamps could drop the box
-        # into a solid cell when the blocking cell was diagonal to the
-        # movement (corner pits) -- the player then sat *inside* blocks,
-        # and the next clamps teleported it straight through walls.
+        # INVARIANT: the box must be collision-free after every axis step
+        # (see sweep_axis for the flush-clamp guard; X and Z share it,
+        # Y has its own sub-stepped landing logic below).
         var px = Float64(self.pos[0])
         var py = Float64(self.pos[1])
         var pz = Float64(self.pos[2])
@@ -311,48 +354,8 @@ struct Player(ImplicitlyCopyable):
                     self.on_ground = True
                     break
 
-        if abs(dx) > 1e-9:
-            var nx = px + dx
-            if not box_collides(grid, nx, py, pz):
-                px = nx
-            else:
-                var flush = px
-                if dx > 0.0:
-                    # clamp against the entered cell's left face
-                    var c = floor(nx + PLAYER_HW)
-                    var f = Float64(c) - PLAYER_HW - PHYS_SKIN
-                    if f > px:
-                        flush = f
-                else:
-                    var c = floor(nx - PLAYER_HW)
-                    var f = Float64(c) + 1.0 + PLAYER_HW + PHYS_SKIN
-                    if f < px:
-                        flush = f
-                if flush != px and not box_collides(
-                    grid, flush, py, pz
-                ):
-                    px = flush
-
-        if abs(dz) > 1e-9:
-            var nz = pz + dz
-            if not box_collides(grid, px, py, nz):
-                pz = nz
-            else:
-                var flush = pz
-                if dz > 0.0:
-                    var c = floor(nz + PLAYER_HW)
-                    var f = Float64(c) - PLAYER_HW - PHYS_SKIN
-                    if f > pz:
-                        flush = f
-                else:
-                    var c = floor(nz - PLAYER_HW)
-                    var f = Float64(c) + 1.0 + PLAYER_HW + PHYS_SKIN
-                    if f < pz:
-                        flush = f
-                if flush != pz and not box_collides(
-                    grid, px, py, flush
-                ):
-                    pz = flush
+        px = sweep_axis(grid, 0, px, py, pz, dx)
+        pz = sweep_axis(grid, 2, px, py, pz, dz)
 
         # ---- Y axis (gravity) ----
         var ny = py + self.vel_y * dt

@@ -6,8 +6,16 @@
 #
 # Pointer-returning calls follow the documented std.ffi malloc pattern:
 # the returned Pointer[...] values are indexed with `p[unsafe_offset=i]`.
+#
+# REFACTOR: the vke_malloc_* / vke_free bindings used to live here, which
+# forced PURE modules (noise, worldgrid) to import the Vulkan engine
+# binding layer just to allocate memory. Game-data allocation is now the
+# mem.mojo module; vk.mojo keeps only genuine engine bindings (the
+# scratch buffers ARE engine state, so vke_scratch_* stays).
 
 from std.ffi import external_call, c_int, c_size_t
+
+from mem import mem_malloc_i32, mem_free
 
 # ---- event bits (sdl_shim.c) ----
 comptime VKE_EVT_QUIT = 1
@@ -88,25 +96,25 @@ def vke_mouse_lheld() raises -> Bool:
 def vke_fb_size() raises -> Tuple[Int, Int]:
     # actual swapchain extent (two int* out-params through the FFI);
     # dedicated mallocs -- the shared scratch would alias both pointers
-    var px = vke_malloc_i32(1)
-    var py = vke_malloc_i32(1)
+    var px = mem_malloc_i32(1)
+    var py = mem_malloc_i32(1)
     external_call["vke_fb_size", NoneType](px, py)
     var w = Int(px[unsafe_offset=0])
     var h = Int(py[unsafe_offset=0])
-    external_call["vke_free", NoneType](px)
-    external_call["vke_free", NoneType](py)
+    mem_free(px)
+    mem_free(py)
     return (w, h)
 
 def vke_window_size() raises -> Tuple[Int, Int]:
     # the SDL window size in logical coordinates -- where mouse coords
     # live; may differ from the swapchain extent on HiDPI desktops
-    var px = vke_malloc_i32(1)
-    var py = vke_malloc_i32(1)
+    var px = mem_malloc_i32(1)
+    var py = mem_malloc_i32(1)
     external_call["vke_window_size", NoneType](px, py)
     var w = Int(px[unsafe_offset=0])
     var h = Int(py[unsafe_offset=0])
-    external_call["vke_free", NoneType](px)
-    external_call["vke_free", NoneType](py)
+    mem_free(px)
+    mem_free(py)
     return (w, h)
 
 # ---- timing ----
@@ -124,33 +132,7 @@ def vke_time_ns() raises -> Int:
     # monotonic nanoseconds (VKE_BENCH world-build timings)
     return Int(external_call["vke_time_ns", Int]())
 
-# ---- memory (game data lives in Mojo, allocated through the shim) ----
-
-def vke_malloc_u8(count: Int) raises -> Pointer[UInt8, MutUntrackedOrigin]:
-    return external_call["vke_malloc_u8", Pointer[UInt8, MutUntrackedOrigin]](
-        c_size_t(count)
-    )
-
-def vke_malloc_u32(count: Int) raises -> Pointer[UInt32, MutUntrackedOrigin]:
-    return external_call["vke_malloc_u32", Pointer[UInt32, MutUntrackedOrigin]](
-        c_size_t(count)
-    )
-
-def vke_malloc_i32(count: Int) raises -> Pointer[Int32, MutUntrackedOrigin]:
-    return external_call["vke_malloc_i32", Pointer[Int32, MutUntrackedOrigin]](
-        c_size_t(count)
-    )
-
-def vke_malloc_f32(count: Int) raises -> Pointer[Float32, MutUntrackedOrigin]:
-    return external_call["vke_malloc_f32", Pointer[Float32, MutUntrackedOrigin]](
-        c_size_t(count)
-    )
-
-def vke_free(ptr: Pointer[UInt8, MutUntrackedOrigin]) raises:
-    external_call["vke_free", NoneType](ptr)
-
-def vke_free_u32(ptr: Pointer[UInt32, MutUntrackedOrigin]) raises:
-    external_call["vke_free", NoneType](ptr)
+# ---- engine scratch buffers (shared staging memory, NOT owned data) ----
 
 def vke_scratch_u32(bytes: Int) raises -> Pointer[UInt32, MutUntrackedOrigin]:
     return external_call["vke_scratch_u32", Pointer[UInt32, MutUntrackedOrigin]](

@@ -12,7 +12,7 @@
 
 from std.math import floor
 
-from vk import vke_malloc_i32
+from mem import mem_malloc_i32, mem_free
 
 comptime STRETCH_CONSTANT2: Float64 = -0.211324865405187
 comptime SQUISH_CONSTANT2: Float64 = 0.366025403784439
@@ -32,10 +32,10 @@ struct NoiseState(ImplicitlyCopyable):
     var rng: UInt64
 
     def __init__(out self, seed: Int) raises:
-        self.perm = vke_malloc_i32(256)
-        self.perm_grad3 = vke_malloc_i32(256)
-        self.grads2 = vke_malloc_i32(16)
-        self.grads3 = vke_malloc_i32(72)
+        self.perm = mem_malloc_i32(256)
+        self.perm_grad3 = mem_malloc_i32(256)
+        self.grads2 = mem_malloc_i32(16)
+        self.grads3 = mem_malloc_i32(72)
         self.rng = UInt64(seed) ^ 0x9E3779B97F4A7C15
 
         # GRADIENTS2 (2D gradients, 8 x 2)
@@ -58,7 +58,7 @@ struct NoiseState(ImplicitlyCopyable):
             self.grads3[unsafe_offset=i] = Int32(g3[i])
 
         # opensimplex _init(seed): LCG-driven permutation
-        var source = vke_malloc_i32(256)
+        var source = mem_malloc_i32(256)
         for i in range(256):
             self.perm[unsafe_offset=i] = 0
             self.perm_grad3[unsafe_offset=i] = 0
@@ -78,6 +78,7 @@ struct NoiseState(ImplicitlyCopyable):
                 (Int(self.perm[unsafe_offset=i]) % 24) * 3
             )
             source[unsafe_offset=r] = source[unsafe_offset=i]
+        mem_free(source)    # all entries were copied into perm/perm_grad3
 
 # ---- RNG (replaces `from random import random` in terrain_gen.py) ----
 # Deterministic xorshift64*; the original used numba's (itself

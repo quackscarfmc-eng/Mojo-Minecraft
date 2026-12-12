@@ -36,7 +36,7 @@ from settings import (
     TREE_PROBABILITY, TREE_HEIGHT, TREE_H_HEIGHT, TREE_H_WIDTH,
     WATER_LINE,
 )
-from worldgrid import COL_CHUNKS, ChunkColumn
+from worldgrid import COL_CHUNKS, ChunkColumn, ring_len, ring_cell
 
 # ---- terrain shape (tuned against a Python opensimplex prototype) ----
 comptime WARP_FREQ: Float64 = 0.004     # domain-warp frequency
@@ -170,22 +170,21 @@ def get_height_int(state: NoiseState, x: Int, z: Int) -> Int:
 
 def find_spawn(state: NoiseState) -> Tuple[Float64, Float64]:
     # spiral out from the origin in 8-block steps until a dry-land column
-    # shows up; returns the spawn (x + 0.5, z + 0.5) center-cell position
+    # shows up; returns the spawn (x + 0.5, z + 0.5) center-cell position.
+    # Ring cells are visited nearest-ring-first in ring_cell order
+    # (dz-outer, dx-inner), so the FIRST dry column found is deterministic.
     var best_x = 8
     var best_z = 8
     var found = False
-    for r in range(0, 2048, 8):
-        for dz in range(-r, r + 1, 8):
-            for dx in range(-r, r + 1, 8):
-                if max(abs(dx), abs(dz)) != r:
-                    continue    # ring cells only
-                var h = get_height(state, 8 + dx, 8 + dz)
-                if h > WATER_LINE + 3.0:
-                    best_x = 8 + dx
-                    best_z = 8 + dz
-                    found = True
-                    break
-            if found:
+    for ri in range(0, 256):
+        for k in range(ring_len(ri)):
+            var (dx, dz) = ring_cell(ri, k)
+            var wx = 8 + dx * 8
+            var wz = 8 + dz * 8
+            if get_height(state, wx, wz) > WATER_LINE + 3.0:
+                best_x = wx
+                best_z = wz
+                found = True
                 break
         if found:
             break
