@@ -1,2 +1,4 @@
-render_distance=32
+# runtime options written by the game (ESC menu)
 gui_scale=50
+render_distance=32
+window_mode=2

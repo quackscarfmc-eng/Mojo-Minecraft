@@ -102,24 +102,50 @@ def ao_tap(pad: Pointer[UInt8, MutUntrackedOrigin], i: Int) -> Int:
 
 def _is_sky(nh: MeshNeighborhood, ax: Int, ay: Int, az: Int) -> Bool:
     # face classification: the face's air cell is sky-connected when it
-    # sits at/above the carve ceiling (height - crust) of its own column.
+    # sits at/above the carve ceiling (height - crust) of its OWN column.
     # Naturally the crust is solid, so no natural face is affected; the
     # boundary exists for PLAYER-DUG pockets in the crust, whose faces
     # must stay visible while the camera is above ground (the render-side
-    # camera-underground test uses the same carve-ceiling depth). Only
-    # called for faces that actually emit (air cells inside the world),
-    # so the local coordinates are always within the center column.
-    var lx = ax - (Int(nh.cx0) << CHUNK_SHIFT)
-    var lz = az - (Int(nh.cz0) << CHUNK_SHIFT)
-    if lx < 0:
-        lx = 0
-    elif lx > CHUNK_MASK:
-        lx = CHUNK_MASK
-    if lz < 0:
-        lz = 0
-    elif lz > CHUNK_MASK:
-        lz = CHUNK_MASK
-    var h = Int(nh.heights[unsafe_offset=lz * CHUNK_SIZE + lx])
+    # camera-underground test uses the same carve-ceiling depth).
+    #
+    # HOLE FIX: border faces have their air cell in a NEIGHBORING column
+    # (x/z +- 1 of the meshed chunk). The old code clamped that cell into
+    # the CENTER column's heightmap, so on steep terrain across a chunk
+    # border a whole cliff face could be misfiled into the cave stream --
+    # invisible above ground, leaving a see-through hole in the world.
+    # The column the air cell belongs to decides now.
+    #
+    # CORNER-HOLE FIX: a border block on a chunk corner edge has air
+    # cells in a DIAGONAL column (x AND z +- 1). Those cells classify
+    # against the diagonal neighbor's own heightmap now; the old code
+    # resolved them through an edge neighbor (N/S overrode E/W), which
+    # misfiled the corner strips' faces into the cave stream wherever
+    # terrain height stepped sharply across a chunk corner -- thin
+    # see-through strips at every affected chunk corner.
+    var ix = (ax >> CHUNK_SHIFT) - Int(nh.cx0)
+    var iz = (az >> CHUNK_SHIFT) - Int(nh.cz0)
+    var heights = nh.heights
+    if ix == 0:
+        if iz == -1:
+            heights = nh.h_n
+        elif iz == 1:
+            heights = nh.h_s
+    elif iz == 0:
+        if ix == -1:
+            heights = nh.h_w
+        elif ix == 1:
+            heights = nh.h_e
+    elif ix == -1 and iz == -1:
+        heights = nh.h_nw
+    elif ix == 1 and iz == -1:
+        heights = nh.h_ne
+    elif ix == -1 and iz == 1:
+        heights = nh.h_sw
+    elif ix == 1 and iz == 1:
+        heights = nh.h_se
+    var h = Int(heights[
+        unsafe_offset=(az & CHUNK_MASK) * CHUNK_SIZE + (ax & CHUNK_MASK)
+    ])
     return ay >= h - CAVE_TOP_MARGIN
 
 

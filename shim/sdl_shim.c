@@ -12,6 +12,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
 /* ---- dlsym'd SDL2 functions ---- */
 static int   (*pSDL_Init)(Uint32);
@@ -26,7 +28,13 @@ static Uint32 (*pSDL_GetRelativeMouseState)(int *, int *);
 static int   (*pSDL_SetRelativeMouseMode)(SDL_bool);
 static int   (*pSDL_GetMouseState)(int *, int *);
 static void  (*pSDL_GetWindowSize)(SDL_Window *, int *, int *);
+static void  (*pSDL_SetWindowSize)(SDL_Window *, int, int);
 static int   (*pSDL_GetDisplayUsableBounds)(int, SDL_Rect *);
+static int   (*pSDL_GetDisplayBounds)(int, SDL_Rect *);
+static int   (*pSDL_SetWindowFullscreen)(SDL_Window *, Uint32);
+static void  (*pSDL_MaximizeWindow)(SDL_Window *);
+static void  (*pSDL_RestoreWindow)(SDL_Window *);
+static Uint32 (*pSDL_GetWindowFlags)(SDL_Window *);
 static void  (*pSDL_Vulkan_GetDrawableSize)(SDL_Window *, int *, int *);
 static int   (*pSDL_ShowCursor)(int);
 static Uint64 (*pSDL_GetPerformanceCounter)(void);
@@ -87,7 +95,13 @@ int vke_sdl_init(int width, int height, const char *title)
     SDL_LOAD(SDL_SetRelativeMouseMode);
     SDL_LOAD(SDL_GetMouseState);
     SDL_LOAD(SDL_GetWindowSize);
+    SDL_LOAD(SDL_SetWindowSize);
     SDL_LOAD(SDL_GetDisplayUsableBounds);
+    SDL_LOAD(SDL_GetDisplayBounds);
+    SDL_LOAD(SDL_SetWindowFullscreen);
+    SDL_LOAD(SDL_MaximizeWindow);
+    SDL_LOAD(SDL_RestoreWindow);
+    SDL_LOAD(SDL_GetWindowFlags);
     /* optional (SDL >= 2.0.5 has it; guard every use): the Vulkan
      * drawable size in PIXELS -- needed when the compositor does not
      * report a swapchain currentExtent (Wayland) */
@@ -188,6 +202,10 @@ void vke_sdl_alert(const char *title, const char *msg)
 
 /* ---- exported event/input helpers (see shim.h) ---- */
 
+/* VKE_HOLD_LMB="from,to" bookkeeping (ticks advance in vke_poll_events) */
+static long g_poll_count = 0;
+static long g_hold_lmb_from = -1, g_hold_lmb_to = -1;
+
 int vke_poll_events(void)
 {
     int bits = 0;
@@ -219,6 +237,18 @@ int vke_poll_events(void)
         }
     }
     polls++;
+    g_poll_count = polls;
+    /* VKE_HOLD_LMB="from,to" (deterministic hold-to-dig testing) */
+    if (g_hold_lmb_from < 0) {
+        const char *e = getenv("VKE_HOLD_LMB");
+        if (e) {
+            long a, b;
+            if (sscanf(e, "%ld,%ld", &a, &b) == 2 && b > a) {
+                g_hold_lmb_from = a;
+                g_hold_lmb_to = b;
+            }
+        }
+    }
     for (int i = 0; i < click_count; i++) {
         if (click_frames[i] == polls) {
             bits |= (click_side[i] == 'r') ? VKE_EVT_RCLICK : VKE_EVT_LCLICK;
@@ -339,7 +369,7 @@ int vke_trace_enabled(void)
     if (cached < 0) {
         const char *e = getenv("VKE_TRACE");
         cached = e ? atoi(e) : 0;
-        if (cached > 2) cached = 2;
+        if (cached > 3) cached = 3;
     }
     return cached;
 }
@@ -417,6 +447,16 @@ int vke_mouse_rel_y(void) { return g_rel_y; }
 
 void vke_set_ui_mode(int on)
 {
+    /* mode switches are rare (menu open / resume); log them so input
+     * regressions ("mouse capture broken after resume") are visible in
+     * a headless Xvfb trace run */
+    static int last = -1;
+    if (on != last) {
+        fprintf(stderr, "[vke] mouse mode -> %s\n",
+                on ? "menu (pointer free, cursor shown)"
+                   : "game (pointer grabbed, relative motion)");
+        last = on;
+    }
     if (on) {
         pSDL_SetRelativeMouseMode(SDL_FALSE);
         if (pSDL_ShowCursor) pSDL_ShowCursor(SDL_ENABLE);
@@ -446,11 +486,135 @@ int vke_mouse_y(void)
 
 int vke_mouse_lheld(void)
 {
+    /* VKE_HOLD_LMB="from,to": poll ticks [from,to) read as LMB held --
+     * deterministic hold-to-dig testing (matches VKE_CLICK; the tick
+     * counter advances once per vke_poll_events). */
+    if (g_hold_lmb_from >= 0 && g_poll_count > g_hold_lmb_from
+        && g_poll_count <= g_hold_lmb_to)
+        return 1;
     if (g_inj_active || g_inj_held)
         return g_inj_held;
     if (!pSDL_GetMouseState) return 0;
     Uint32 st = pSDL_GetMouseState(NULL, NULL);
     return (st & SDL_BUTTON_LMASK) ? 1 : 0;
+}
+
+int vke_mouse_rheld(void)
+{
+    /* right button currently held -- the place-block repeat timer in
+     * world.update_interaction polls this every frame (like Minecraft's
+     * hold-right-click block placing at 4 blocks / second) */
+    if (!pSDL_GetMouseState) return 0;
+    Uint32 st = pSDL_GetMouseState(NULL, NULL);
+    return (st & SDL_BUTTON_RMASK) ? 1 : 0;
+}
+
+int64_t vke_seed_random(void)
+{
+    /* RANDOM-WORLD UPDATE: a fresh random seed for every game instance.
+     * 8 bytes from /dev/urandom when available; otherwise a fallback mix
+     * of wall time, CPU clock and the process id run through splitmix64
+     * (same mixer the terrain generator uses per column). The result is
+     * clamped to a nonzero positive Int so callers never confuse it
+     * with the "unset env var" sentinel 0. */
+    unsigned long long s = 0;
+    FILE *f = fopen("/dev/urandom", "rb");
+    if (f) {
+        size_t n = fread(&s, sizeof s, 1, f);
+        fclose(f);
+        if (n != 1) s = 0;
+    }
+    if (s == 0) {
+        s = (unsigned long long)time(NULL) * 0x9E3779B97F4A7C15ULL
+            ^ ((unsigned long long)clock() << 21)
+            ^ ((unsigned long long)getpid() * 0xBF58476D1CE4E5B9ULL);
+        s ^= s >> 30; s *= 0xBF58476D1CE4E5B9ULL;
+        s ^= s >> 27; s *= 0x94D049BB133111EBULL;
+        s ^= s >> 31;
+    }
+    if (s > 0x7FFFFFFFFFFFFFFFULL) s &= 0x7FFFFFFFFFFFFFFFULL;
+    if (s == 0) s = 1;
+    return (int64_t)s;
+}
+
+/* ---- window mode (windowed / maximized / fullscreen) ----
+ *
+ * WINDOW-MODE UPDATE: the game can now be maximized and taken
+ * fullscreen from the ESC settings menu (three segmented buttons) or
+ * with the F11 key. Fullscreen is BORDERLESS DESKTOP fullscreen
+ * (SDL_WINDOW_FULLSCREEN_DESKTOP): no display-mode change, the
+ * compositor keeps its scale/rotation, and toggling back is instant.
+ * The pre-fullscreen window size is remembered so returning to
+ * windowed restores it exactly; on compositors without a window
+ * manager (bare X11, kiosks, Xvfb CI) the window is resized explicitly
+ * as a fallback, because the _NET_WM_STATE messages a WM would act on
+ * go unheard. The Vulkan swapchain follows the new window size on its
+ * own (the frame loop re-polls the drawable size every frame and
+ * recreates the swapchain on a change; the projection aspect + the
+ * menu layout are re-derived from the live extent too). */
+
+/* last WINDOWED size (restored when leaving fullscreen/maximized) */
+static int g_win_saved_w = 0, g_win_saved_h = 0;
+
+static void vke_win_remember_windowed(void)
+{
+    /* remember the current window size iff we are in normal windowed
+     * state (the size we should come back to later) */
+    if (g_window && pSDL_GetWindowFlags && pSDL_GetWindowSize) {
+        Uint32 f = pSDL_GetWindowFlags(g_window);
+        if (!(f & SDL_WINDOW_FULLSCREEN) && !(f & SDL_WINDOW_MAXIMIZED)) {
+            int ww = 0, wh = 0;
+            pSDL_GetWindowSize(g_window, &ww, &wh);
+            if (ww > 0 && wh > 0) {
+                g_win_saved_w = ww;
+                g_win_saved_h = wh;
+            }
+        }
+    }
+}
+
+void vke_window_set_mode(int mode)
+{
+    if (!g_window)
+        return;
+    vke_win_remember_windowed();
+    if (mode == VKE_WINDOW_FULLSCREEN) {
+        pSDL_SetWindowFullscreen(g_window, 0);
+        /* WM-less fallback: resize to the whole display ourselves -- a
+         * window manager would cover the screen for FULLSCREEN_DESKTOP,
+         * but without one the _NET_WM_STATE message goes unheard */
+        if (pSDL_GetDisplayBounds) {
+            SDL_Rect r;
+            if (pSDL_GetDisplayBounds(0, &r) == 0 && r.w > 0 && r.h > 0)
+                pSDL_SetWindowSize(g_window, r.w, r.h);
+        }
+        pSDL_SetWindowFullscreen(g_window, SDL_WINDOW_FULLSCREEN_DESKTOP);
+    } else if (mode == VKE_WINDOW_MAXIMIZED) {
+        pSDL_SetWindowFullscreen(g_window, 0);
+        pSDL_MaximizeWindow(g_window);
+    } else {
+        pSDL_SetWindowFullscreen(g_window, 0);
+        pSDL_RestoreWindow(g_window);
+        /* restore the remembered windowed size (no-op with a WM that
+         * already did it; the fix for WM-less compositors) */
+        if (g_win_saved_w > 0 && g_win_saved_h > 0)
+            pSDL_SetWindowSize(g_window, g_win_saved_w, g_win_saved_h);
+    }
+    fprintf(stderr, "[vke] window mode -> %s\n",
+            mode == 2 ? "fullscreen (borderless desktop)"
+                      : (mode == 1 ? "maximized" : "windowed"));
+}
+
+int vke_window_mode(void)
+{
+    if (!g_window || !pSDL_GetWindowFlags)
+        return VKE_WINDOW_WINDOWED;
+    Uint32 f = pSDL_GetWindowFlags(g_window);
+    if (f & SDL_WINDOW_FULLSCREEN)
+        return VKE_WINDOW_FULLSCREEN;
+    if (f & SDL_WINDOW_MAXIMIZED)
+        return VKE_WINDOW_MAXIMIZED;
+    return VKE_WINDOW_WINDOWED;
 }
 
 void vke_window_size(int *w, int *h)

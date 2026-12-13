@@ -1,14 +1,11 @@
 #version 450
-/* Vulkan port of shaders/voxel_marker.frag. frame.png at binding 2. */
+/* voxel_marker.frag -- solid thin black outline (see voxel_marker.vert).
+ * No texture, no tint: the line rasterizer delivers the 1-px black
+ * selection box, dark enough to read against bright terrain and thin
+ * enough to feel Minecraft-native. */
 
 layout(location = 0) out vec4 fragColor;
 
-layout(set = 0, binding = 2) uniform sampler2D u_texture_0;
-
-layout(location = 0) in vec3 marker_color;
-layout(location = 1) in vec2 uv;
-
 void main() {
-    fragColor = texture(u_texture_0, uv);
-    fragColor.rgb += marker_color;
+    fragColor = vec4(0.0, 0.0, 0.0, 1.0);
 }

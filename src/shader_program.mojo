@@ -37,7 +37,7 @@ from vk import (
     vke_pipeline_create, vke_pipeline_bind, vke_globals_write,
     vke_scratch_f32,
     VKE_VFMT_U32_1, VKE_VFMT_U32_3, VKE_VFMT_F32_2_F32_3, VKE_VFMT_UI,
-    VKE_PIPE_CULL, VKE_PIPE_BLEND, VKE_PIPE_NO_DEPTH,
+    VKE_PIPE_CULL, VKE_PIPE_BLEND, VKE_PIPE_NO_DEPTH, VKE_PIPE_LINES,
 )
 
 comptime GLOBALS_FLOATS = 44  # 176 bytes / 4
@@ -50,6 +50,7 @@ comptime FOG_EXPAND_BLOCKS_PER_SEC: Float64 = 640.0
 struct Pipelines(ImplicitlyCopyable):
     var chunk: Int
     var voxel_marker: Int
+    var crack: Int
     var water: Int
     var clouds: Int
     var ui: Int
@@ -65,7 +66,18 @@ struct Pipelines(ImplicitlyCopyable):
         # misc.y), dissolving into the sky; alpha == 1 for the rest is a
         # plain opaque draw
         self.voxel_marker = vke_pipeline_create(
-            "voxel_marker", VKE_VFMT_F32_2_F32_3, VKE_PIPE_CULL | VKE_PIPE_BLEND
+            "voxel_marker", VKE_VFMT_F32_2_F32_3, VKE_PIPE_LINES
+        )
+        # SELECTION-BOX REWORK: the outline is a 1-px black LINE_LIST
+        # wireframe cube (thin, always visible on every exposed edge;
+        # depth-tested so edges buried against solid neighbors stay
+        # occluded, like Minecraft). The old bold-red textured cube
+        # dropped edge pixels at grazing angles.
+        # dig crack overlay (Minecraft destroy stages): a blended,
+        # depth-tested slightly-inflated cube around the block being
+        # dug; the fragment shader grows cracks from the dig progress
+        self.crack = vke_pipeline_create(
+            "crack", VKE_VFMT_F32_2_F32_3, VKE_PIPE_CULL | VKE_PIPE_BLEND
         )
         self.water = vke_pipeline_create(
             "water", VKE_VFMT_F32_2_F32_3, VKE_PIPE_BLEND
@@ -78,8 +90,8 @@ struct Pipelines(ImplicitlyCopyable):
             "ui", VKE_VFMT_UI, VKE_PIPE_BLEND | VKE_PIPE_NO_DEPTH
         )
         # ------------------------- #
-        if self.chunk == 0 or self.voxel_marker == 0 or self.water == 0 \
-            or self.clouds == 0 or self.ui == 0:
+        if self.chunk == 0 or self.voxel_marker == 0 or self.crack == 0 \
+            or self.water == 0 or self.clouds == 0 or self.ui == 0:
             print("vke: pipeline creation failed (run build.sh first: shaders/spv/*.spv)")
         self.fog_end_cur = 0.0
 

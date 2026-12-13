@@ -48,7 +48,7 @@ struct Scene:
         self.world.seed = seed
         # synchronous first ring of the streamed world around the spawn
         self.world.preload_area(spawn_cx, spawn_cz)
-        self.voxel_marker.build()
+        self.voxel_marker.build(self.pipes.crack)
         self.water.build()
         self.clouds.build(state, spawn_cx, spawn_cz)
         self.ui.build(self.pipes.ui)
@@ -78,10 +78,15 @@ struct Scene:
         # (ctx.enable(mgl.CULL_FACE) is implicit: the marker pipeline
         #  was created with culling enabled)
 
-        # voxel selection
+        # voxel selection outline + dig crack overlay
         vke_pipeline_bind(self.pipes.voxel_marker)
         if not vke_env_flag("VKE_NO_MARKER"):
             self.voxel_marker.render(self.world.voxel_handler)
+
+        # in-game HUD (block hotbar + dig progress), drawn on top of the
+        # world with the menu's no-depth ui pipeline
+        if not self.ui.open and not vke_env_flag("VKE_NO_HUD"):
+            self.ui.render_hud(self.world.voxel_handler)
 
         # settings menu (drawn last, no depth interaction)
         if self.ui.open and not vke_env_flag("VKE_UI_FIRST"):

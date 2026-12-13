@@ -33,13 +33,17 @@ from std.math import floor, max, min
 
 from settings import (
     RENDER_DIST_CHUNKS_MIN, RENDER_DIST_CHUNKS_MAX,
+    SAND, GRASS, DIRT, STONE, SNOW, LEAVES, WOOD,
 )
+from voxel_handler import VoxelHandler
 from mem import mem_malloc_f32
 from vk import (
     vke_mesh_create_f32, vke_mesh_replace_f32_unsync,
     vke_mesh_draw, vke_fb_size, vke_window_size, vke_pipeline_bind,
     vke_push_misc, vke_env_int, vke_config_read_int,
-    VKE_EVT_LCLICK,
+    vke_window_mode,
+    VKE_EVT_LCLICK, VKE_WINDOW_WINDOWED, VKE_WINDOW_MAXIMIZED,
+    VKE_WINDOW_FULLSCREEN,
 )
 
 # ---- font atlas geometry (must match scripts/make_font_atlas.py) ----
@@ -69,17 +73,65 @@ comptime UI_SCALE_MAX = 4.0
 comptime UI_MULT_MIN = 0.5
 comptime UI_MULT_MAX = 3.0
 
+# ---- in-game HUD (Minecraft-style hotbar + dig progress) ----
+# slot geometry in design units (scaled like the menu layout)
+comptime HUD_SLOT = 52.0
+comptime HUD_GAP = 6.0
+comptime HUD_MARGIN = 26.0      # hotbar lift above the screen bottom
+comptime HUD_SLOTS = 7
+
+
+def hud_block_name(id: Int) -> String:
+    # display name of a placeable block (hotbar ids SAND..WOOD)
+    if id == SAND:
+        return String("Sand")
+    if id == GRASS:
+        return String("Grass")
+    if id == DIRT:
+        return String("Dirt")
+    if id == STONE:
+        return String("Stone")
+    if id == SNOW:
+        return String("Snow")
+    if id == LEAVES:
+        return String("Leaves")
+    if id == WOOD:
+        return String("Wood")
+    return String("?")
+
+
+def hud_block_code(id: Int) -> String:
+    # two-letter hotbar code (fits a slot at text scale 0.75)
+    if id == SAND:
+        return String("SA")
+    if id == GRASS:
+        return String("GR")
+    if id == DIRT:
+        return String("DI")
+    if id == STONE:
+        return String("ST")
+    if id == SNOW:
+        return String("SN")
+    if id == LEAVES:
+        return String("LE")
+    if id == WOOD:
+        return String("WO")
+    return String("?")
+
 struct UIResult(ImplicitlyCopyable):
     var rd_changed: Bool
     var rd: Int
     var exit: Bool
     var gui_scale_pct: Int    # 0 = unchanged; else the new GUI scale (percent)
+    var win_mode: Int        # -1 = unchanged; else the new window mode
+                             # (0 windowed / 1 maximized / 2 fullscreen)
 
     def __init__(out self):
         self.rd_changed = False
         self.rd = 0
         self.exit = False
         self.gui_scale_pct = 0
+        self.win_mode = -1
 
 
 struct UIState(ImplicitlyCopyable):
@@ -115,6 +167,19 @@ struct UIState(ImplicitlyCopyable):
     var r_plus: Rect
     var r_resume: Rect
     var r_exit: Rect
+    # window-mode segmented buttons (WINDOWED / MAXIMIZED / FULLSCREEN)
+    var r_win0: Rect
+    var r_win1: Rect
+    var r_win2: Rect
+    var win_mode: Int    # mirror of the live window mode (0/1/2)
+
+    # ---- in-game HUD state (separate mesh, same vertex scratch) ----
+    var hud_mesh: Int
+    var hud_vert_count: Int
+    var hud_sel: Int          # selected hotbar block id (cached)
+    var hud_stage: Int        # cached dig stage (0..9)
+    var hud_w: Int            # framebuffer size the HUD was built for
+    var hud_h: Int
 
     def __init__(out self) raises:
         self.open = False
@@ -169,6 +234,22 @@ struct UIState(ImplicitlyCopyable):
         self.r_plus = Rect(0.0, 0.0, 0.0, 0.0)
         self.r_resume = Rect(0.0, 0.0, 0.0, 0.0)
         self.r_exit = Rect(0.0, 0.0, 0.0, 0.0)
+        self.r_win0 = Rect(0.0, 0.0, 0.0, 0.0)
+        self.r_win1 = Rect(0.0, 0.0, 0.0, 0.0)
+        self.r_win2 = Rect(0.0, 0.0, 0.0, 0.0)
+        # current window mode: read from the live window (main.mojo may
+        # also re-sync it after a startup option or the F11 hotkey)
+        self.win_mode = 0
+        try:
+            self.win_mode = vke_window_mode()
+        except:
+            pass
+        self.hud_mesh = 0
+        self.hud_vert_count = 0
+        self.hud_sel = -1
+        self.hud_stage = -1
+        self.hud_w = 0
+        self.hud_h = 0
 
     def refresh_size(mut self) raises:
         # re-poll both sizes every frame: the swapchain is recreated on
@@ -197,6 +278,14 @@ struct UIState(ImplicitlyCopyable):
         if rd != self.render_dist:
             self.render_dist = rd
             self.dirty = True
+
+    def sync_win_mode(mut self, mode: Int):
+        # window is the source of truth; the segmented buttons follow
+        # (called at startup and after the F11 hotkey flips fullscreen)
+        if mode >= VKE_WINDOW_WINDOWED and mode <= VKE_WINDOW_FULLSCREEN:
+            if mode != self.win_mode:
+                self.win_mode = mode
+                self.dirty = True
 
     def toggle(mut self) -> Bool:
         # returns the new open state (main switches the mouse mode)
@@ -333,6 +422,12 @@ struct UIState(ImplicitlyCopyable):
                     / (UI_MULT_MAX - UI_MULT_MIN)
                 self.drag2_fx0 = fx
                 self.drag2_tw0 = self.r_track2[2]
+            elif self._hit(fx, fy, self.r_win0):
+                self._pick_win_mode(VKE_WINDOW_WINDOWED, res)
+            elif self._hit(fx, fy, self.r_win1):
+                self._pick_win_mode(VKE_WINDOW_MAXIMIZED, res)
+            elif self._hit(fx, fy, self.r_win2):
+                self._pick_win_mode(VKE_WINDOW_FULLSCREEN, res)
             elif self._hit(fx, fy, self.r_resume):
                 self.open = False      # RESUME
                 self.dirty = True
@@ -403,6 +498,14 @@ struct UIState(ImplicitlyCopyable):
         out += String(rem) + String("x")
         return out
 
+    def _pick_win_mode(mut self, mode: Int, mut res: UIResult):
+        # window-mode segmented button: report the pick (main.mojo
+        # applies it to the live window + persists it) and highlight it
+        if mode != self.win_mode:
+            self.win_mode = mode
+            res.win_mode = mode
+            self.dirty = True
+
     # ---- buttons ----
 
     def _button(mut self, x: Float64, y: Float64, w: Float64, h: Float64,
@@ -427,10 +530,10 @@ struct UIState(ImplicitlyCopyable):
         # GUI scale: the monitor-dependent auto-scale (design proportion,
         # e.g. ~1.12 on a 1632x918 window) times the user's slider
         # multiplier, clamped so the panel ALWAYS fits the framebuffer
-        # (panel 780x640 design units + margin) no matter the slider.
+        # (panel 780x740 design units + margin) no matter the slider.
         var auto_s = min(w / DESIGN_W, h / DESIGN_H)
         var s = auto_s * self.scale_mult
-        var s_fit = min(w / 820.0, h / 680.0)
+        var s_fit = min(w / 820.0, h / 780.0)
         s = max(UI_MULT_MIN, min(s, s_fit, UI_SCALE_MAX))
         self.scale = s
 
@@ -439,7 +542,7 @@ struct UIState(ImplicitlyCopyable):
 
         # panel + frame
         var pw = 780.0 * s
-        var ph = 640.0 * s
+        var ph = 740.0 * s
         var px = (w - pw) * 0.5
         var py = (h - ph) * 0.5
         self._rect(px, py, pw, ph, 0.07, 0.08, 0.10, 0.96)
@@ -522,20 +625,63 @@ struct UIState(ImplicitlyCopyable):
         self._text(hi2, tx2 + tw2 - self._text_width(hi2, s),
                    ty2 + 20.0 * s, s, 0.5, 0.52, 0.55, 1.0)
 
+        # ---- window mode row ----
+        # three segmented buttons: WINDOWED / MAXIMIZED / FULLSCREEN (the
+        # current one is highlighted green); clicking reports the pick
+        # through UIResult and main.mojo applies + persists it. F11 also
+        # toggles fullscreen at any time (main.mojo).
+        var rowy3 = py + 448.0 * s
+        self._text(String("Window"), px + 44.0 * s, rowy3, s,
+                   0.85, 0.86, 0.88, 1.0)
+        var bwx = 190.0 * s
+        var bwh = 46.0 * s
+        var bw_gap = 14.0 * s
+        var bx3 = px + pw - 44.0 * s - (bwx * 3.0 + bw_gap * 2.0)
+        var by3 = rowy3 + 46.0 * s
+        self.r_win0 = Rect(bx3, by3, bwx, bwh)
+        self.r_win1 = Rect(bx3 + bwx + bw_gap, by3, bwx, bwh)
+        self.r_win2 = Rect(bx3 + 2.0 * (bwx + bw_gap), by3, bwx, bwh)
+        var fr = 0.30
+        var fg = 0.31
+        var fb = 0.34
+        if self.win_mode == 0:
+            fr = 0.33
+            fg = 0.50
+            fb = 0.33
+        self._button(bx3, by3, bwx, bwh, String("WINDOWED"), fr, fg, fb)
+        fr = 0.30
+        fg = 0.31
+        fb = 0.34
+        if self.win_mode == 1:
+            fr = 0.33
+            fg = 0.50
+            fb = 0.33
+        self._button(bx3 + bwx + bw_gap, by3, bwx, bwh, String("MAXIMIZED"),
+                     fr, fg, fb)
+        fr = 0.30
+        fg = 0.31
+        fb = 0.34
+        if self.win_mode == 2:
+            fr = 0.33
+            fg = 0.50
+            fb = 0.33
+        self._button(bx3 + 2.0 * (bwx + bw_gap), by3, bwx, bwh,
+                     String("FULLSCREEN"), fr, fg, fb)
+
         # ---- buttons ----
         var bw = 340.0 * s
         var bh = 56.0 * s
         var bx = midx - bw * 0.5
-        self.r_resume = Rect(bx, py + 430.0 * s, bw, bh)
-        self._button(bx, py + 430.0 * s, bw, bh, String("RESUME"),
+        self.r_resume = Rect(bx, py + 570.0 * s, bw, bh)
+        self._button(bx, py + 570.0 * s, bw, bh, String("RESUME"),
                      0.30, 0.31, 0.34)
-        self.r_exit = Rect(bx, py + 430.0 * s + bh + 20.0 * s, bw, bh)
-        self._button(bx, py + 430.0 * s + bh + 20.0 * s, bw, bh,
+        self.r_exit = Rect(bx, py + 570.0 * s + bh + 20.0 * s, bw, bh)
+        self._button(bx, py + 570.0 * s + bh + 20.0 * s, bw, bh,
                      String("EXIT GAME"), 0.42, 0.16, 0.15)
 
         # footer hints
         self._text_centered(
-            String("ESC resume | sliders: drag / - + | F fly | LMB dig | RMB build"),
+            String("ESC resume | F11 fullscreen | sliders: drag / - +"),
             midx, py + ph - 46.0 * s, s, 0.55, 0.57, 0.60, 1.0,
         )
 
@@ -549,6 +695,133 @@ struct UIState(ImplicitlyCopyable):
             vke_mesh_replace_f32_unsync(self.mesh, self.verts, bytes,
                                         self.vert_count)
         self.dirty = False
+
+    # ---- in-game HUD (Minecraft-style hotbar + dig progress) ----
+
+    def build_hud(mut self, sel: Int, progress: Float64,
+                  breaking: Bool) raises:
+        # bake the HUD into its own (small) dynamic mesh: a 7-slot hotbar
+        # (keys 1..7), the selected block's name and, while digging, a
+        # progress bar + block name. Uses the same vertex scratch and
+        # emitters as the menu; the menu rebuild resets vert_count, so
+        # the two meshes never share a frame's emission.
+        self.vert_count = 0
+        var w = Float64(self.fb_w)
+        var h = Float64(self.fb_h)
+        var auto_s = min(w / DESIGN_W, h / DESIGN_H)
+        var s = auto_s * self.scale_mult
+        s = max(UI_MULT_MIN, min(s, UI_SCALE_MAX, 1.2))   # HUD stays small
+
+        # hotbar panel + slots, centered at the bottom
+        var slot = HUD_SLOT * s
+        var gap = HUD_GAP * s
+        var bar_w = Float64(HUD_SLOTS) * slot + Float64(HUD_SLOTS - 1) * gap
+        var x0 = (w - bar_w) * 0.5
+        var y0 = h - HUD_MARGIN * s - slot
+        self._rect(x0 - 8.0 * s, y0 - 8.0 * s, bar_w + 16.0 * s,
+                   slot + 16.0 * s, 0.04, 0.04, 0.06, 0.55)
+        var stage = Int(floor(min(1.0, max(0.0, progress)) * 10.0))
+        for i in range(HUD_SLOTS):
+            var id = SAND + i
+            var sx = x0 + Float64(i) * (slot + gap)
+            if id == sel:
+                self._rect(sx, y0, slot, slot, 0.30, 0.32, 0.35, 0.95)
+                self._rect_border(sx, y0, slot, slot, 2.0 * s,
+                                  0.95, 0.96, 0.98, 1.0)
+            else:
+                self._rect(sx, y0, slot, slot, 0.13, 0.14, 0.16, 0.90)
+                self._rect_border(sx, y0, slot, slot, 2.0 * s,
+                                  0.30, 0.31, 0.34, 1.0)
+            var code = hud_block_code(id)
+            var cw = self._text_width(code, 0.75 * s)
+            self._text(code, sx + slot * 0.5 - cw * 0.5,
+                       y0 + slot * 0.5 - Float64(FONT_CELL - 2) * 0.75 * s
+                           * 0.5,
+                       0.75 * s, 0.88, 0.89, 0.91, 1.0)
+            var key = String("") + String(i + 1)
+            self._text(key, sx + 4.0 * s, y0 + 2.0 * s, 0.45 * s,
+                       0.45, 0.47, 0.50, 1.0)
+
+        # selected block name above the hotbar
+        var name = String("Block: ") + hud_block_name(sel)
+        self._text_centered(name, w * 0.5, y0 - 40.0 * s, s,
+                            0.92, 0.93, 0.95, 1.0)
+
+        # ---- cross-hair (Minecraft-style plus at the EXACT frame center) ----
+        # The dig/place ray (voxel_handler.ray_cast) starts at the camera
+        # and follows cam.forward -- the geometric center of the screen.
+        # Without a marker the exact aim point was invisible, which made
+        # block targeting feel buggy and inconsistent; the cross-hair now
+        # shows precisely where interaction is calculated from. A dark
+        # shadow behind the white bars keeps it visible against both the
+        # sky and bright terrain.
+        var ccx = w * 0.5
+        var ccy = h * 0.5
+        var arm = 5.0 * s            # half length of one cross arm
+        var th = 1.0 * s             # half thickness of the white bars
+        if th < 1.0:
+            th = 1.0
+        # shadow (slightly larger, translucent black)
+        self._rect(ccx - arm - 1.0 * s, ccy - th - 1.0 * s,
+                   2.0 * arm + 2.0 * s, 2.0 * th + 2.0 * s,
+                   0.0, 0.0, 0.0, 0.28)
+        self._rect(ccx - th - 1.0 * s, ccy - arm - 1.0 * s,
+                   2.0 * th + 2.0 * s, 2.0 * arm + 2.0 * s,
+                   0.0, 0.0, 0.0, 0.28)
+        # white cross bars
+        self._rect(ccx - arm, ccy - th, 2.0 * arm, 2.0 * th,
+                   0.95, 0.95, 0.95, 0.92)
+        self._rect(ccx - th, ccy - arm, 2.0 * th, 2.0 * arm,
+                   0.95, 0.95, 0.95, 0.92)
+
+        # dig progress bar (while LMB digging is in progress)
+        if breaking:
+            var bw = 240.0 * s
+            var bh = 10.0 * s
+            var bx = (w - bw) * 0.5
+            var by = y0 - 22.0 * s
+            self._rect(bx, by, bw, bh, 0.06, 0.06, 0.08, 0.85)
+            self._rect(bx + 1.5 * s, by + 1.5 * s,
+                       (bw - 3.0 * s) * progress, bh - 3.0 * s,
+                       0.36, 0.66, 0.36, 1.0)
+
+        var bytes = self.vert_count * 8 * 4
+        if self.hud_mesh == 0:
+            self.hud_mesh = vke_mesh_create_f32(self.verts, bytes,
+                                                self.vert_count)
+        else:
+            vke_mesh_replace_f32_unsync(self.hud_mesh, self.verts, bytes,
+                                        self.vert_count)
+        self.hud_vert_count = self.vert_count
+        self.hud_sel = sel
+        self.hud_stage = stage
+        self.hud_w = self.fb_w
+        self.hud_h = self.fb_h
+
+    def render_hud(mut self, handler: VoxelHandler) raises:
+        # called every frame while the ESC menu is CLOSED (scene.render):
+        # rebuild only when the displayed state changes (selection, dig
+        # stage, framebuffer size, or an active dig animating the bar)
+        self.refresh_size()
+        var sel = handler.new_voxel_id
+        var progress = handler.break_progress
+        if progress < 0.0:
+            progress = 0.0
+        if progress > 1.0:
+            progress = 1.0
+        var breaking = progress > 0.0
+        var stage = Int(floor(progress * 10.0))
+        if self.hud_mesh == 0 or sel != self.hud_sel \
+            or stage != self.hud_stage or breaking \
+            or self.hud_w != self.fb_w or self.hud_h != self.fb_h:
+            self.build_hud(sel, progress, breaking)
+        vke_pipeline_bind(self.pipe)
+        vke_push_misc(
+            Float32(1.0 / Float64(self.fb_w)),
+            Float32(1.0 / Float64(self.fb_h)),
+            0.0, 0.0,
+        )
+        vke_mesh_draw(self.hud_mesh, self.hud_vert_count)
 
     # ---- render ----
 

@@ -34,6 +34,12 @@
 #define VKE_PIPE_CULL   0x01   /* enable back-face culling      */
 #define VKE_PIPE_BLEND  0x02   /* enable alpha blending         */
 #define VKE_PIPE_NO_DEPTH 0x04 /* disable depth test/write (UI) */
+#define VKE_PIPE_LINES  0x08   /* LINE_LIST topology (marker box) */
+
+/* ---- window modes (vke_window_set_mode / vke_window_mode) ---- */
+#define VKE_WINDOW_WINDOWED  0    /* normal window (restores maximized)  */
+#define VKE_WINDOW_MAXIMIZED 1    /* fill the desktop, still a window    */
+#define VKE_WINDOW_FULLSCREEN 2   /* borderless desktop fullscreen      */
 
 #ifdef __cplusplus
 extern "C" {
@@ -45,6 +51,17 @@ void  vke_shutdown(void);
 
 /* ---- window helpers ---- */
 void  vke_sdl_alert(const char *title, const char *msg); /* msg box on error */
+
+/* ---- window mode (windowed / maximized / fullscreen) ----
+ * mode: VKE_WINDOW_WINDOWED 0 = restore a normal window,
+ *       VKE_WINDOW_MAXIMIZED 1 = maximize the window,
+ *       VKE_WINDOW_FULLSCREEN 2 = borderless desktop fullscreen
+ * (SDL_SetWindowFullscreen(0) + SDL_RestoreWindow/SDL_MaximizeWindow).
+ * The swapchain is resized automatically afterwards (the game re-polls
+ * its extent every frame). vke_window_mode() reports the CURRENT mode
+ * from the live window flags. */
+void  vke_window_set_mode(int mode);
+int   vke_window_mode(void);
 
 /* ---- input (replaces pygame.event / pygame.key / pygame.mouse) ---- */
 int   vke_poll_events(void);
@@ -60,6 +77,13 @@ void  vke_set_ui_mode(int on);
 int   vke_mouse_x(void);
 int   vke_mouse_y(void);
 int   vke_mouse_lheld(void);   /* left button currently held */
+int   vke_mouse_rheld(void);   /* right button currently held */
+
+/* ---- world seeding ----
+ * A fresh nonzero random seed for every game instance (/dev/urandom,
+ * falling back to time^clock^pid mixed with splitmix64). The game uses
+ * it when VKE_SEED is not set, so every launch explores a new world. */
+int64_t vke_seed_random(void);
 
 /* ---- debug gates (headless testing) ---- */
 int   vke_trace_enabled(void);

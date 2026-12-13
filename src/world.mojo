@@ -5,7 +5,7 @@
 # startup. This world is endless:
 #
 #   * voxel storage lives in worldgrid.WorldGrid -- a dynamically grown
-#     pool of chunk columns (32 x 384 x 32 voxels each) addressed by an
+#     pool of chunk columns (32 x 576 x 32 voxels each) addressed by an
 #     (cx, cz) hash table, with columns generated on demand and freed
 #     when they fall out of range;
 #   * update() streams around the camera: generates columns out to
@@ -31,13 +31,13 @@
 
 from std.math import floor
 
-from glm import IVec3
+from glm import IVec3, ivec3, Vec3
 from noise import NoiseState
 from camera import Camera
 from terrain_gen import (
     GenStats, generate_column, get_height, CAVE_LATTICE_VOL, CAVE_TOP_MARGIN,
 )
-from voxel_handler import VoxelHandler, ray_cast
+from voxel_handler import VoxelHandler, ray_cast, break_time_for
 from worldgrid import (
     WorldGrid, MeshNeighborhood, grid_get, grid_place,
     grid_remove, grid_voxel_id, grid_is_solid, grid_fill_neighborhood,
@@ -50,16 +50,33 @@ from settings import (
     RENDER_DIST_CHUNKS_MAX, LOAD_MARGIN_CHUNKS, UNLOAD_MARGIN_CHUNKS,
     MESH_MARGIN_CHUNKS, FADE_BLOCKS, DRAW_SLACK_BLOCKS, PRELOAD_MESH_RINGS,
     RENDER_DIST_CAVE, GEN_BUDGET_MS, MESH_BUDGET_MS, UNLOAD_PER_FRAME,
-    SEED_DEFAULT, DIRT,
+    SEED_DEFAULT, DIRT, SAND, WOOD,
+    PLAYER_HW, PLAYER_HEIGHT, PLACE_REPEAT_MS, BEDROCK_Y,
 )
 from mem import (
     mem_malloc_u8, mem_malloc_i32, mem_malloc_f32, mem_malloc_ptrs,
     mem_free, mem_zero_bytes, mem_copy_bytes,
 )
-from vk import vke_env_int, vke_time_ns
+from vk import vke_env_int, vke_time_ns, VKE_EVT_RCLICK
 
 def _ms_since(t0: Int) raises -> Float64:
     return Float64(vke_time_ns() - t0) / 1_000_000.0
+
+
+def _cell_hits_player(wx: Int, wy: Int, wz: Int, feet: Vec3) -> Bool:
+    # would a block placed at integer cell (wx, wy, wz) intersect the
+    # player AABB (0.6 x 1.8 at feet)? Minecraft refuses to place a
+    # block inside the player's own body.
+    var px = Float64(feet[0])
+    var py = Float64(feet[1])
+    var pz = Float64(feet[2])
+    if Float64(wx) >= px + PLAYER_HW or Float64(wx + 1) <= px - PLAYER_HW:
+        return False
+    if Float64(wy) >= py + PLAYER_HEIGHT or Float64(wy + 1) <= py:
+        return False
+    if Float64(wz) >= pz + PLAYER_HW or Float64(wz + 1) <= pz - PLAYER_HW:
+        return False
+    return True
 
 
 struct World:
@@ -205,7 +222,9 @@ struct World:
         var up = upload and self.mesh_upload
         var nh = MeshNeighborhood(
             self.nh_scratch_ptrs, self.nh_scratch_stored,
-            col.heights, col.cx, col.cz
+            col.heights, col.heights, col.heights, col.heights,
+            col.heights, col.heights, col.heights, col.heights,
+            col.heights, col.cx, col.cz,
         )
         grid_fill_neighborhood(self.grid, nh, cx, cz)
         for cy in range(COL_CHUNKS):
@@ -330,20 +349,25 @@ struct World:
         self.built_radius_chunks = built
 
     def fog_cap_blocks(self) -> Float64:
-        # radial distance (blocks) at which geometry may still appear:
-        # the fog must reach full opacity just before it. With the
-        # half-render margin the frontier normally sits at
-        # render_dist + MESH_MARGIN, so the cap is the end of the fade
-        # band (cutoff + FADE_BLOCKS); while streaming lags (fast flight,
-        # a freshly raised render distance) the smaller frontier binds.
+        # radial distance (blocks) at which the fog reaches FULL opacity.
+        # SEE-THROUGH FIX: the cap is the RENDER-DISTANCE CUTOFF (not the
+        # far end of the half-render fade band). Terrain past the cutoff
+        # is drawn translucent (the anti-pop fade), which previously
+        # showed through into the sky at "slightly further distances";
+        # with the fog fully opaque AT the cutoff, the whole translucent
+        # band hides behind it -- Minecraft-style horizon. While streaming
+        # lags (fast flight, a freshly raised render distance) the smaller
+        # meshed frontier binds, so newly appearing chunks still
+        # materialize behind 100% fog. The extra MESH_MARGIN rings past
+        # the cutoff remain as mesh hysteresis, so the fog wall no longer
+        # pulses on chunk crossings.
         var b = self.built_radius_chunks
         if b < 0:
             b = 0
         var cap = Float64(b) * Float64(CHUNK_SIZE)
-        var band_end = Float64(self.render_dist_chunks) * Float64(CHUNK_SIZE) \
-            + FADE_BLOCKS
-        if cap > band_end:
-            cap = band_end
+        var cutoff = Float64(self.render_dist_chunks) * Float64(CHUNK_SIZE)
+        if cap > cutoff:
+            cap = cutoff
         return cap
 
     def update(mut self, cam: Camera) raises:
@@ -441,67 +465,163 @@ struct World:
             return
         var nh = MeshNeighborhood(
             self.nh_scratch_ptrs, self.nh_scratch_stored,
-            col.heights, col.cx, col.cz
+            col.heights, col.heights, col.heights, col.heights,
+            col.heights, col.heights, col.heights, col.heights,
+            col.heights, col.cx, col.cz,
         )
         grid_fill_neighborhood(self.grid, nh, cx, cz)
         var rec = col.recs[unsafe_offset=cy]
         rec_build_mesh(rec, nh, cy, self.mesh_upload)
         col.recs[unsafe_offset=cy] = rec
 
-    def set_voxel(mut self) raises:
-        # apply the pending voxel interaction (world.set_voxel ->
-        # handler.add/remove in the original port)
-        var h = self.voxel_handler
-        if h.voxel_id == 0:
-            return
+    # ---- voxel edits (Minecraft-style digging / placing) ----
 
-        if h.interaction_mode:
-            # ---- add a voxel against the hit face's normal ----
-            var wx = Int(h.voxel_world_pos[0]) + Int(h.voxel_normal[0])
-            var wy = Int(h.voxel_world_pos[1]) + Int(h.voxel_normal[1])
-            var wz = Int(h.voxel_world_pos[2]) + Int(h.voxel_normal[2])
-            if wy < 0 or wy >= WORLD_H * CHUNK_SIZE:
-                return
-            var cx = wx >> CHUNK_SHIFT
-            var cy = wy >> CHUNK_SHIFT
-            var cz = wz >> CHUNK_SHIFT
-            var slot = grid_get(self.grid, cx, cz)
-            if slot < 0:
-                return
-            var col = self.grid.cols[unsafe_offset=slot]
-            if grid_voxel_id(self.grid, wx, wy, wz) != 0:
-                return    # not empty
-            if cy >= Int(col.stored_chunks):
-                # built above the stored headroom: grow the column first
-                self.grow_column(cx, cz, cy + 1)
-                slot = grid_get(self.grid, cx, cz)
-                col = self.grid.cols[unsafe_offset=slot]
-            var li = (wx & CHUNK_MASK) + CHUNK_SIZE * (wz & CHUNK_MASK) \
-                + CHUNK_AREA * (wy & CHUNK_MASK)
-            col.voxels[unsafe_offset=cy * CHUNK_VOL + li] = UInt8(h.new_voxel_id)
-            var rec = col.recs[unsafe_offset=cy]
-            if rec.is_empty:
-                rec.is_empty = False
-                col.recs[unsafe_offset=cy] = rec
-            self._rebuild_chunk_mesh(cx, cy, cz)
-            self._rebuild_boundary(h.voxel_local_pos, wx, wy, wz)
-        else:
-            # ---- remove the targeted voxel ----
-            var wx = Int(h.voxel_world_pos[0])
+    def select_block(mut self, voxel_id: Int):
+        # hotbar selection: the block type RMB places (keys 1..7 -> ids
+        # SAND..WOOD, see main.mojo)
+        if voxel_id >= SAND and voxel_id <= WOOD:
+            self.voxel_handler.new_voxel_id = voxel_id
+
+    def remove_voxel(mut self, wx: Int, wy: Int, wz: Int) raises -> Bool:
+        # break the block at world cell (wx, wy, wz); returns True when a
+        # voxel was actually removed. The bottom layer of the world is
+        # unbreakable bedrock (like Minecraft -- the crack overlay never
+        # progresses on it either).
+        if wy == BEDROCK_Y:
+            return False
+        var cx = wx >> CHUNK_SHIFT
+        var cy = wy >> CHUNK_SHIFT
+        var cz = wz >> CHUNK_SHIFT
+        var slot = grid_get(self.grid, cx, cz)
+        if slot < 0:
+            return False
+        var col = self.grid.cols[unsafe_offset=slot]
+        if cy >= Int(col.stored_chunks):
+            return False
+        var li = (wx & CHUNK_MASK) + CHUNK_SIZE * (wz & CHUNK_MASK) \
+            + CHUNK_AREA * (wy & CHUNK_MASK)
+        if col.voxels[unsafe_offset=cy * CHUNK_VOL + li] == 0:
+            return False
+        col.voxels[unsafe_offset=cy * CHUNK_VOL + li] = UInt8(0)
+        self._rebuild_chunk_mesh(cx, cy, cz)
+        self._rebuild_boundary(
+            ivec3(wx & CHUNK_MASK, wy & CHUNK_MASK, wz & CHUNK_MASK),
+            wx, wy, wz,
+        )
+        return True
+
+    def place_voxel(mut self, wx: Int, wy: Int, wz: Int, voxel_id: Int,
+                    player_feet: Vec3) raises -> Bool:
+        # place `voxel_id` at world cell (wx, wy, wz): the cell must be
+        # empty, loaded and inside the world bounds, and must not
+        # intersect the player (Minecraft will not entomb you). Returns
+        # True when a block was actually placed.
+        if wy < 0 or wy >= WORLD_H * CHUNK_SIZE:
+            return False
+        if grid_voxel_id(self.grid, wx, wy, wz) != 0:
+            return False    # not empty
+        if _cell_hits_player(wx, wy, wz, player_feet):
+            return False    # would overlap the player AABB
+        var cx = wx >> CHUNK_SHIFT
+        var cy = wy >> CHUNK_SHIFT
+        var cz = wz >> CHUNK_SHIFT
+        var slot = grid_get(self.grid, cx, cz)
+        if slot < 0:
+            return False
+        var col = self.grid.cols[unsafe_offset=slot]
+        if cy >= Int(col.stored_chunks):
+            # built above the stored headroom: grow the column first
+            self.grow_column(cx, cz, cy + 1)
+            slot = grid_get(self.grid, cx, cz)
+            col = self.grid.cols[unsafe_offset=slot]
+        var li = (wx & CHUNK_MASK) + CHUNK_SIZE * (wz & CHUNK_MASK) \
+            + CHUNK_AREA * (wy & CHUNK_MASK)
+        col.voxels[unsafe_offset=cy * CHUNK_VOL + li] = UInt8(voxel_id)
+        var rec = col.recs[unsafe_offset=cy]
+        if rec.is_empty:
+            rec.is_empty = False
+            col.recs[unsafe_offset=cy] = rec
+        self._rebuild_chunk_mesh(cx, cy, cz)
+        self._rebuild_boundary(
+            ivec3(wx & CHUNK_MASK, wy & CHUNK_MASK, wz & CHUNK_MASK),
+            wx, wy, wz,
+        )
+        return True
+
+    def update_interaction(mut self, bits: Int, lheld: Bool, rheld: Bool,
+                           delta_ms: Float64, player_feet: Vec3) raises:
+        # MINECRAFT-STYLE BLOCK INTERACTION, one frame at a time:
+        #
+        #   LMB (hold): DIG the targeted block. Progress accumulates on
+        #     the current target only -- moving the aim to another block
+        #     or releasing the button resets it, exactly like Minecraft's
+        #     dig progress. When the per-type break time (settings.mojo
+        #     BREAK_TIME_*) elapses the block pops, and while the button
+        #     stays held digging continues on the next target behind it.
+        #     The crack overlay (voxel_marker + the "crack" pipeline)
+        #     renders handler.break_progress.
+        #
+        #   RMB (press): PLACE the selected hotbar block against the hit
+        #     face. Holding the button re-places every PLACE_REPEAT_MS
+        #     (Minecraft's 4 blocks / second auto-place).
+        #
+        # The ray target was refreshed by world.update() earlier in the
+        # frame, so the handler holds the current hit.
+        var h = self.voxel_handler
+        var dt = delta_ms
+        if dt < 0.0:
+            dt = 0.0
+        if dt > 250.0:
+            dt = 250.0    # tab-out spike guard: progress must not jump
+
+        # ---- RMB: place (press, then auto-repeat while held) ----
+        var place_now = (bits & VKE_EVT_RCLICK) != 0
+        if not place_now and rheld:
+            h.place_timer -= dt
+            if h.place_timer <= 0.0:
+                place_now = True
+        var attempted = place_now and h.voxel_id != 0
+        if attempted:
+            var px = Int(h.voxel_world_pos[0]) + Int(h.voxel_normal[0])
+            var py = Int(h.voxel_world_pos[1]) + Int(h.voxel_normal[1])
+            var pz = Int(h.voxel_world_pos[2]) + Int(h.voxel_normal[2])
+            _ = self.place_voxel(px, py, pz, h.new_voxel_id, player_feet)
+        if attempted or (bits & VKE_EVT_RCLICK) != 0:
+            # a placement attempt (or a press with nothing in reach)
+            # restarts the auto-repeat window; while the button is merely
+            # held, the timer counts down toward the next attempt
+            h.place_timer = PLACE_REPEAT_MS
+        elif not rheld:
+            h.place_timer = 0.0
+
+        # ---- LMB: hold to dig ----
+        var same = h.voxel_id != 0 \
+            and Int(h.break_target[0]) == Int(h.voxel_world_pos[0]) \
+            and Int(h.break_target[1]) == Int(h.voxel_world_pos[1]) \
+            and Int(h.break_target[2]) == Int(h.voxel_world_pos[2])
+        if lheld and h.voxel_id != 0:
             var wy = Int(h.voxel_world_pos[1])
-            var wz = Int(h.voxel_world_pos[2])
-            var cx = Int(h.chunk_cx)
-            var cy = Int(h.chunk_cy)
-            var cz = Int(h.chunk_cz)
-            var slot = grid_get(self.grid, cx, cz)
-            if slot < 0:
-                return
-            var col = self.grid.cols[unsafe_offset=slot]
-            var li = (wx & CHUNK_MASK) + CHUNK_SIZE * (wz & CHUNK_MASK) \
-                + CHUNK_AREA * (wy & CHUNK_MASK)
-            col.voxels[unsafe_offset=cy * CHUNK_VOL + li] = UInt8(0)
-            self._rebuild_chunk_mesh(cx, cy, cz)
-            self._rebuild_boundary(h.voxel_local_pos, wx, wy, wz)
+            if not same:
+                h.break_target = h.voxel_world_pos
+                h.break_progress = 0.0
+            if wy == BEDROCK_Y:
+                h.break_progress = 0.0   # bedrock: never cracks, never pops
+            else:
+                h.break_progress += dt * 0.001 / break_time_for(h.voxel_id)
+                if h.break_progress >= 1.0:
+                    # the block pops; the next frame's ray cast targets
+                    # the block behind it and digging continues while held
+                    _ = self.remove_voxel(
+                        Int(h.voxel_world_pos[0]), wy,
+                        Int(h.voxel_world_pos[2]),
+                    )
+                    h.break_progress = 0.0
+                    h.break_target = ivec3(-1, -1, -1)
+        else:
+            # released / no target: Minecraft resets the dig progress
+            h.break_progress = 0.0
+            h.break_target = ivec3(-1, -1, -1)
+        self.voxel_handler = h
 
     def _rebuild_boundary(self, local_pos: IVec3, wx: Int, wy: Int,
                           wz: Int) raises:
@@ -531,11 +651,7 @@ struct World:
             self._rebuild_chunk_mesh(wx >> CHUNK_SHIFT, wy >> CHUNK_SHIFT,
                                      (wz + 1) >> CHUNK_SHIFT)
 
-    def switch_mode(mut self):
-        self.voxel_handler.interaction_mode = \
-            not self.voxel_handler.interaction_mode
-
-    # ---- headless benchmark (VKE_BENCH=1) ----
+# ---- headless benchmark (VKE_BENCH=1) ----
 
     def bench_build(mut self, mut state: NoiseState, radius: Int) raises:
         # generate + mesh a finite (2r+1)^2 column region around the
@@ -558,7 +674,9 @@ struct World:
             var cz = Int(col.cz)
             var nh = MeshNeighborhood(
                 self.nh_scratch_ptrs, self.nh_scratch_stored,
-                col.heights, col.cx, col.cz
+                col.heights, col.heights, col.heights, col.heights,
+                col.heights, col.heights, col.heights, col.heights,
+                col.heights, col.cx, col.cz,
             )
             grid_fill_neighborhood(self.grid, nh, cx, cz)
             for cy in range(COL_CHUNKS):

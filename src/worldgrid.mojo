@@ -2,7 +2,7 @@
 #
 # The old engine held one flat 905M-voxel allocation addressed by a fixed
 # chunk_index formula (x + WORLD_W*z + WORLD_AREA*y). An infinite world
-# cannot do that: chunk columns (32 x 384 x 32) now live in a dynamically
+# cannot do that: chunk columns (32 x 576 x 32) now live in a dynamically
 # grown pool owned by WorldGrid, and (cx, cz) -> column lookups go through
 # an open-addressing hash table (linear probing, tombstone-free, rehash at
 # 70% load). Everything here is plain data over raw pointers, so the whole
@@ -10,7 +10,7 @@
 # (ray casts, physics, meshing).
 #
 # Column memory: a column allocates voxel bytes only up to its local
-# terrain maximum (stored_chunks of the 12 possible vertical chunks); air
+# terrain maximum (stored_chunks of the 18 possible vertical chunks); air
 # above the surface is implicit (reads as 0). Player edits above the
 # stored range grow the allocation (world.grow_column).
 #
@@ -33,7 +33,7 @@ from mem import (
 from vk import vke_mesh_free
 
 # vertical chunks per column and their byte sizes
-comptime COL_CHUNKS = WORLD_H                       # 12
+comptime COL_CHUNKS = WORLD_H                       # 18 (576-tall world)
 comptime COL_MAX_BYTES = COL_CHUNKS * CHUNK_VOL     # fully-grown column
 
 # hash table: initial slot count (grown by rehash at 70% load)
@@ -390,6 +390,30 @@ struct MeshNeighborhood(ImplicitlyCopyable):
     var ptrs: Pointer[Pointer[UInt8, MutUntrackedOrigin], MutUntrackedOrigin]
     var stored: Pointer[Int32, MutUntrackedOrigin]
     var heights: Pointer[Int32, MutUntrackedOrigin]  # center column 32x32
+    # edge-neighbor heightmaps (N/S/E/W columns of the 3x3 ring). Border
+    # faces of the meshed chunk have their AIR CELL in the neighboring
+    # column, so the surface/cave classification must use THAT column's
+    # height -- the center's height misfiled cliff faces at chunk borders
+    # into the cave stream (invisible above ground = see-through holes
+    # in the world, HOLE FIX). Missing neighbors fall back to the center.
+    var h_n: Pointer[Int32, MutUntrackedOrigin]
+    var h_s: Pointer[Int32, MutUntrackedOrigin]
+    var h_e: Pointer[Int32, MutUntrackedOrigin]
+    var h_w: Pointer[Int32, MutUntrackedOrigin]
+    # DIAGONAL-neighbor heightmaps (NW/NE/SW/SE columns of the 3x3 ring).
+    # CORNER-HOLE FIX: a border block on a chunk corner edge (local x AND
+    # z both at a face border) has the air cells of its x/z side faces in
+    # a DIAGONAL column. The old code classified those cells against an
+    # edge neighbor's heightmap (the N/S branch overrode the E/W one), so
+    # wherever terrain height stepped sharply across a chunk corner the
+    # affected faces were misfiled into the cave stream -- invisible from
+    # above ground, leaving thin see-through strips at chunk corners
+    # ("blocks with missing faces at large distances"). The diagonal
+    # column the air cell actually belongs to decides now.
+    var h_nw: Pointer[Int32, MutUntrackedOrigin]
+    var h_ne: Pointer[Int32, MutUntrackedOrigin]
+    var h_sw: Pointer[Int32, MutUntrackedOrigin]
+    var h_se: Pointer[Int32, MutUntrackedOrigin]
     var cx0: Int32
     var cz0: Int32
 
@@ -399,10 +423,26 @@ struct MeshNeighborhood(ImplicitlyCopyable):
                  ],
                  stored: Pointer[Int32, MutUntrackedOrigin],
                  heights: Pointer[Int32, MutUntrackedOrigin],
+                 h_n: Pointer[Int32, MutUntrackedOrigin],
+                 h_s: Pointer[Int32, MutUntrackedOrigin],
+                 h_e: Pointer[Int32, MutUntrackedOrigin],
+                 h_w: Pointer[Int32, MutUntrackedOrigin],
+                 h_nw: Pointer[Int32, MutUntrackedOrigin],
+                 h_ne: Pointer[Int32, MutUntrackedOrigin],
+                 h_sw: Pointer[Int32, MutUntrackedOrigin],
+                 h_se: Pointer[Int32, MutUntrackedOrigin],
                  cx0: Int32, cz0: Int32):
         self.ptrs = ptrs
         self.stored = stored
         self.heights = heights
+        self.h_n = h_n
+        self.h_s = h_s
+        self.h_e = h_e
+        self.h_w = h_w
+        self.h_nw = h_nw
+        self.h_ne = h_ne
+        self.h_sw = h_sw
+        self.h_se = h_se
         self.cx0 = cx0
         self.cz0 = cz0
 
@@ -415,6 +455,17 @@ def grid_fill_neighborhood(g: WorldGrid, mut nh: MeshNeighborhood,
     if center < 0:
         return    # neighborhood center must exist (every caller checks)
     nh.heights = g.cols[unsafe_offset=center].heights
+    # edge-neighbor heightmaps (HOLE FIX: border faces classify against
+    # their air cell's OWN column; missing neighbors use the center)
+    nh.h_n = nh.heights
+    nh.h_s = nh.heights
+    nh.h_e = nh.heights
+    nh.h_w = nh.heights
+    # diagonal-neighbor heightmaps (CORNER-HOLE FIX; center fallback)
+    nh.h_nw = nh.heights
+    nh.h_ne = nh.heights
+    nh.h_sw = nh.heights
+    nh.h_se = nh.heights
     for dz in range(-1, 2):
         for dx in range(-1, 2):
             var i = (dx + 1) + 3 * (dz + 1)
@@ -423,5 +474,21 @@ def grid_fill_neighborhood(g: WorldGrid, mut nh: MeshNeighborhood,
                 var col = g.cols[unsafe_offset=slot]
                 nh.ptrs[unsafe_offset=i] = col.voxels
                 nh.stored[unsafe_offset=i] = col.stored_chunks
+                if dx == 0 and dz == -1:
+                    nh.h_n = col.heights
+                elif dx == 0 and dz == 1:
+                    nh.h_s = col.heights
+                elif dx == 1 and dz == 0:
+                    nh.h_e = col.heights
+                elif dx == -1 and dz == 0:
+                    nh.h_w = col.heights
+                elif dx == -1 and dz == -1:
+                    nh.h_nw = col.heights
+                elif dx == 1 and dz == -1:
+                    nh.h_ne = col.heights
+                elif dx == -1 and dz == 1:
+                    nh.h_sw = col.heights
+                elif dx == 1 and dz == 1:
+                    nh.h_se = col.heights
             else:
                 nh.stored[unsafe_offset=i] = -1

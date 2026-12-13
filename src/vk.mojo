@@ -33,6 +33,12 @@ comptime VKE_VFMT_UI = 3            # pos2+uv2+rgba4 settings menu
 comptime VKE_PIPE_CULL = 1
 comptime VKE_PIPE_BLEND = 2
 comptime VKE_PIPE_NO_DEPTH = 4
+comptime VKE_PIPE_LINES = 8   # LINE_LIST topology (selection outline)
+
+# ---- window modes (vke_window_set_mode / vke_window_mode) ----
+comptime VKE_WINDOW_WINDOWED = 0
+comptime VKE_WINDOW_MAXIMIZED = 1
+comptime VKE_WINDOW_FULLSCREEN = 2
 
 # ---- lifecycle ----
 
@@ -84,6 +90,21 @@ def vke_set_ui_mode(on: Int) raises:
     # 0 = pointer grabbed, relative motion (in game)
     external_call["vke_set_ui_mode", NoneType](c_int(on))
 
+# ---- window mode (windowed / maximized / fullscreen) ----
+
+def vke_window_set_mode(mode: Int) raises:
+    # 0 = restore a normal window, 1 = maximize, 2 = borderless desktop
+    # fullscreen (SDL_SetWindowFullscreen(FULLSCREEN_DESKTOP)). The
+    # swapchain follows the new window size automatically (the frame
+    # loop re-polls the drawable size and recreates on a change).
+    external_call["vke_window_set_mode", NoneType](c_int(mode))
+
+
+def vke_window_mode() raises -> Int:
+    # the CURRENT window mode, derived from the live SDL window flags
+    # (0 windowed / 1 maximized / 2 fullscreen)
+    return Int(external_call["vke_window_mode", c_int]())
+
 def vke_mouse_x() raises -> Int:
     return Int(external_call["vke_mouse_x", c_int]())
 
@@ -92,6 +113,14 @@ def vke_mouse_y() raises -> Int:
 
 def vke_mouse_lheld() raises -> Bool:
     return external_call["vke_mouse_lheld", c_int]() != 0
+
+def vke_mouse_rheld() raises -> Bool:
+    # right button held -- the hold-to-place repeat timer polls this
+    return external_call["vke_mouse_rheld", c_int]() != 0
+
+def vke_seed_random() raises -> Int:
+    # fresh nonzero random world seed (see shim/sdl_shim.c)
+    return Int(external_call["vke_seed_random", Int]())
 
 def vke_fb_size() raises -> Tuple[Int, Int]:
     # actual swapchain extent (two int* out-params through the FFI);

@@ -8,9 +8,20 @@
 #     close button;
 #   * while the menu is open, relative mouse deltas are drained so
 #     resuming does not snap the camera;
+#   * the pointer mode (grabbed in game / free in the menu) is synced
+#     from ui.open EVERY frame in ONE place -- the RESUME button closes
+#     the menu inside ui.handle(), and the old loop only re-grabbed the
+#     mouse on the ESC key path, so resuming through the menu left the
+#     OS cursor free and mouse capture broken (MOUSE-CAPTURE FIX);
 #   * world.update() streams terrain around the player (load/mesh/unload
 #     rings with per-frame budgets), and the render distance set in the
 #     menu is applied to the world immediately.
+#
+# MINECRAFT-STYLE BLOCK INTERACTION UPDATE: left mouse is HOLD-TO-DIG
+# (per-block break times + crack overlay) and right mouse PLACES the
+# selected block against the hit face (hold to auto-place at Minecraft's
+# 4 blocks/s). Keys 1..7 pick the block in hand (world.select_block);
+# the old remove/add mode toggle is gone. See world.update_interaction.
 #
 # REFACTOR: the headless VKE_BENCH / VKE_STREAM_TEST harness and the
 # deterministic VKE_AUTO_* UI test hooks now live in headless.mojo, so
@@ -25,7 +36,7 @@ from std.math import floor
 
 from settings import (
     BG_COLOR_R, BG_COLOR_G, BG_COLOR_B,
-    CHUNK_SIZE,
+    CHUNK_SIZE, SAND, WOOD, SDL_SCANCODE_1, SDL_SCANCODE_F11,
 )
 from noise import NoiseState
 from terrain_gen import find_spawn
@@ -34,15 +45,20 @@ from player import Player
 from textures import textures_load
 from shader_program import Pipelines
 from scene import Scene
-from headless import run_world_bench, run_stream_test, TestHooks, resolve_seed
+from headless import (
+    run_world_bench, run_stream_test, run_sky_audit, TestHooks,
+    resolve_seed,
+)
 from vk import (
-    vke_init, vke_shutdown, vke_trace_enabled,
+    vke_init, vke_shutdown, vke_trace_enabled, vke_time_ns,
     vke_poll_events, vke_time_poll, vke_time_secs, vke_time_delta_ms,
     vke_begin_frame, vke_begin_renderpass, vke_end_frame,
     VKE_EVT_QUIT, VKE_EVT_ESC, VKE_EVT_LCLICK, VKE_EVT_RCLICK,
     vke_env_flag, vke_env_int, vke_set_ui_mode, vke_mouse_x, vke_mouse_y,
-    vke_mouse_lheld, vke_mouse_rel_drain, vke_fb_size,
-    vke_config_read_int, vke_config_write_int,
+    vke_mouse_lheld, vke_mouse_rheld, vke_mouse_rel_drain, vke_fb_size,
+    vke_key_down, vke_config_read_int, vke_config_write_int,
+    vke_window_set_mode, vke_window_mode,
+    VKE_WINDOW_WINDOWED, VKE_WINDOW_MAXIMIZED, VKE_WINDOW_FULLSCREEN,
 )
 
 
@@ -57,6 +73,12 @@ def main() raises:
     try:
         if vke_env_flag("VKE_BENCH"):
             run_world_bench()
+            return
+    except:
+        pass
+    try:
+        if vke_env_flag("VKE_SKY_AUDIT"):
+            run_sky_audit()
             return
     except:
         pass
@@ -89,8 +111,8 @@ def main() raises:
 
     # ---- on_init ----
     textures_load()
-    var seed = resolve_seed()
-    print("world seed: ", seed, " (override with VKE_SEED)", sep="")
+    var seed = resolve_seed()          # fresh random seed (VKE_SEED pins it)
+    print("world seed: ", seed, " (reproduce with VKE_SEED=", seed, ")", sep="")
     var state = NoiseState(seed)          # opensimplex _init(seed)
     var player = Player()                 # spawn refined below
     var (sx, sz) = find_spawn(state)      # dry-land column near origin
@@ -122,14 +144,53 @@ def main() raises:
             pass
     scene.ui.sync_rd(scene.world.render_dist_chunks)
     vke_set_ui_mode(0)                    # pointer grabbed, cursor hidden
+    var ui_menu_mode = False              # shim state mirror (sync below)
 
     # ---- run() ----
     var trace = vke_trace_enabled()   # VKE_TRACE=1: player state every 30
     var frame_idx = 0                 # frames; =2: every frame (verbose)
     var hooks = TestHooks()           # VKE_AUTO_* deterministic UI hooks
+    # WINDOW MODE: VKE_WINDOW_MODE=<0/1/2> pins it for a run; otherwise
+    # the persisted options.txt value (set through the ESC menu) is
+    # applied on top of the default windowed window
+    var win_mode_saved = -1
+    try:
+        var wm_env = vke_env_int(String("VKE_WINDOW_MODE"))
+        if wm_env >= VKE_WINDOW_WINDOWED and wm_env <= VKE_WINDOW_FULLSCREEN:
+            win_mode_saved = wm_env
+    except:
+        pass
+    if win_mode_saved < 0:
+        try:
+            var saved_wm = vke_config_read_int(String("window_mode"), -1)
+            if saved_wm >= VKE_WINDOW_WINDOWED \
+               and saved_wm <= VKE_WINDOW_FULLSCREEN:
+                win_mode_saved = saved_wm
+        except:
+            pass
+    if win_mode_saved >= VKE_WINDOW_MAXIMIZED:
+        try:
+            vke_window_set_mode(win_mode_saved)
+            scene.ui.sync_win_mode(win_mode_saved)
+            print("window mode: ",
+                  "fullscreen" if win_mode_saved == VKE_WINDOW_FULLSCREEN
+                  else "maximized", sep="")
+        except:
+            pass
+    # F11 fullscreen toggle (edge-detected: works in game and in the
+    # ESC menu, like Minecraft)
+    var f11_prev = False
 
     while is_running:
+        # VKE_TRACE=3: per-phase frame timing (events / player / world /
+        # interaction / pipes / begin+record+submit render)
+        var phase_trace = trace >= 3
+        var pt_ev = 0
+        var pt_w = 0
+        var pt_i = 0
+        var pt_p = 0
         # ---- handle_events ----
+        var t_phase = vke_time_ns()
         var bits = vke_poll_events()
         if (bits & VKE_EVT_QUIT) != 0:
             is_running = False
@@ -141,10 +202,9 @@ def main() raises:
             player.cam.pitch = radians(hooks.look_pitch_deg)
             player.cam.update()
         # ESC toggles the settings menu (no autorepeat: the shim only
-        # reports genuine keypresses)
+        # reports genuine keypresses); the mouse mode follows below
         if (bits & VKE_EVT_ESC) != 0:
-            var now_open = scene.ui.toggle()
-            vke_set_ui_mode(1 if now_open else 0)
+            _ = scene.ui.toggle()
 
         if scene.ui.open:
             # ---- settings menu: pause the player, feed the UI ----
@@ -175,14 +235,59 @@ def main() raises:
                                          res.gui_scale_pct)
                 except:
                     pass
+            if res.win_mode >= VKE_WINDOW_WINDOWED:
+                # a window-mode button was clicked: apply it to the live
+                # window (maximize / borderless-desktop fullscreen /
+                # restore) and persist the choice for the next launch
+                try:
+                    vke_window_set_mode(res.win_mode)
+                    vke_config_write_int(String("window_mode"), res.win_mode)
+                except:
+                    pass
             if res.exit:
                 is_running = False
-        else:
-            # player.handle_event(event): voxel clicks
-            if (bits & VKE_EVT_LCLICK) != 0:
-                scene.world.set_voxel()
-            if (bits & VKE_EVT_RCLICK) != 0:
-                scene.world.switch_mode()
+
+        # MOUSE-CAPTURE FIX: keep the shim's pointer mode glued to the
+        # menu state no matter WHICH path changed it (the ESC key AND
+        # the menu's RESUME button both run through here). The old loop
+        # only switched the mode on the ESC path, so resuming through
+        # the menu's RESUME button closed the menu but never re-grabbed
+        # the pointer: the OS cursor stayed visible and free and the
+        # game had no mouse capture until the menu was toggled by ESC.
+        # The drain after re-grabbing also drops the relative delta
+        # SDL queues while switching modes, so the view cannot snap.
+        if ui_menu_mode != scene.ui.open:
+            ui_menu_mode = scene.ui.open
+            vke_set_ui_mode(1 if ui_menu_mode else 0)
+            if not ui_menu_mode:
+                vke_mouse_rel_drain()
+        # (voxel clicks are handled in the update phase below: digging
+        #  and placing are hold-to-act mechanics driven every frame by
+        #  world.update_interaction, not one-shot click events)
+
+        # F11: toggle borderless-desktop fullscreen (edge-detected so
+        # holding the key does not flip every frame). Works both in
+        # game and while the ESC menu is open, like Minecraft; the ESC
+        # menu's Window row highlights the live mode.
+        var f11_now = False
+        try:
+            f11_now = vke_key_down(SDL_SCANCODE_F11)
+        except:
+            pass
+        if f11_now and not f11_prev:
+            var want = VKE_WINDOW_FULLSCREEN
+            try:
+                if vke_window_mode() == VKE_WINDOW_FULLSCREEN:
+                    want = VKE_WINDOW_WINDOWED
+            except:
+                pass
+            try:
+                vke_window_set_mode(want)
+                scene.ui.sync_win_mode(want)
+                vke_config_write_int(String("window_mode"), want)
+            except:
+                pass
+        f11_prev = f11_now
 
         # ---- update ----
         vke_time_poll()  # self.delta_time = self.clock.tick()
@@ -199,9 +304,30 @@ def main() raises:
 
         if not scene.ui.open:
             player.update(scene.world.grid, delta_time)
+        if phase_trace:
+            pt_ev = Int(vke_time_ns() - t_phase)
+            t_phase = vke_time_ns()
         # streaming continues behind the menu (camera is paused, so this
         # usually drains to no-op within a few frames)
         scene.update(player.cam, state)
+        if phase_trace:
+            pt_w = Int(vke_time_ns() - t_phase)
+            t_phase = vke_time_ns()
+        if not scene.ui.open:
+            # Minecraft-style block mechanics, once per frame:
+            #   LMB hold digs (per-block time + crack overlay),
+            #   RMB press/hold places the selected block at 4/s,
+            #   keys 1..7 pick the block in hand
+            for k in range(WOOD - SAND + 1):
+                if vke_key_down(SDL_SCANCODE_1 + k):
+                    scene.world.select_block(SAND + k)
+            scene.world.update_interaction(
+                bits, vke_mouse_lheld(), vke_mouse_rheld(),
+                delta_time, player.pos,
+            )
+        if phase_trace:
+            pt_i = Int(vke_time_ns() - t_phase)
+            t_phase = vke_time_ns()
         # fog constants follow the (possibly menu-changed) render distance
         # AND the world's meshed frontier: the fog reaches full opacity at
         # min(render distance, frontier) so chunks that are still streaming
@@ -212,6 +338,9 @@ def main() raises:
             scene.world.fog_cap_blocks(),
             delta_time,
         )
+        if phase_trace:
+            pt_p = Int(vke_time_ns() - t_phase)
+            t_phase = vke_time_ns()
 
         if trace > 0 and (frame_idx % 30 == 0 or trace >= 2):
             print(
@@ -239,5 +368,15 @@ def main() raises:
             )
             scene.render(player.cam)
             vke_end_frame()
+        if phase_trace:
+            var pt_r = Int(vke_time_ns() - t_phase)
+            print(
+                "phases ev=", Float64(pt_ev) / 1000.0,
+                " world=", Float64(pt_w) / 1000.0,
+                " inter=", Float64(pt_i) / 1000.0,
+                " pipes=", Float64(pt_p) / 1000.0,
+                " render=", Float64(pt_r) / 1000.0,
+                " ms",
+            )
 
     vke_shutdown()

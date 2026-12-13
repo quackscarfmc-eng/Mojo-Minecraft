@@ -4,7 +4,7 @@
 # grid built at startup. It is an endless, seed-driven procedural terrain
 # streamed around the player:
 #
-#   * chunk columns (32 x 384 x 32 voxels) are generated on demand in a
+#   * chunk columns (32 x 576 x 32 voxels) are generated on demand in a
 #     LOAD_RADIUS_CHUNKS ring around the player and freed when they fall
 #     out of range (see worldgrid.mojo / world.mojo);
 #   * terrain shape is a function of world coordinates only -- no island
@@ -13,10 +13,23 @@
 #   * the render distance is a runtime setting (ESC menu, 2..32 chunks)
 #     and also drives the streaming radius.
 #
-# Vertical layout is unchanged: WORLD_H (12) chunks of 32^3 stack into a
-# 384-block-tall column. Columns store voxel bytes only up to their local
-# terrain max (see worldgrid.ChunkColumn.stored_chunks); air above is
-# implicit, which cuts streaming memory roughly in half.
+# Vertical layout -- HEIGHT/DEPTH UPDATE: the world is now 18 vertical
+# chunks (576 blocks) tall instead of 12 (384), and the generated terrain
+# band is lifted by TERRAIN_Y_SHIFT so every column carries real depth:
+#
+#   * OLD: heights lived in y ~ 3..372 and were CLAMPED at MAX_TERRAIN_H
+#     372 -- tall mountain ridges ran into the ceiling and came out flat
+#     (mesa tops). Peaks now have ~200 extra blocks of headroom and keep
+#     their natural sharp ridgelines all the way up.
+#   * NEW DEPTH: sea level moves to ~70 (WATER_LINE) and the ocean floor
+#     sits at y ~ 67, so below every surface there are 60+ blocks of
+#     deep stone honeycombed with caves before the unbreakable bedrock at
+#     y = 0 (the cave carver runs from y=5 up to surface-9 like before
+#     -- the band simply spans the added depth automatically).
+#
+# Columns store voxel bytes only up to their local terrain max (see
+# worldgrid.ChunkColumn.stored_chunks); air above is implicit, which cuts
+# streaming memory roughly in half.
 #
 # CHUNK_SIZE must stay <= 63: the packed chunk vertex format stores local
 # x/y/z in 6 bits each (shaders/chunk.vert), and face vertices pack x+1
@@ -38,8 +51,9 @@ comptime NUM_SAMPLES = 1  # antialiasing
 comptime WIN_RES_W = 1600
 comptime WIN_RES_H = 900
 
-# world generation: default seed; override at launch with VKE_SEED=<int>
-# so every run can explore a different random world.
+# world generation: VKE_SEED=<int> pins the world for reproduction;
+# when unset, every launch draws a fresh random seed (vke_seed_random,
+# see headless.resolve_seed) so no two game instances share a world.
 comptime SEED_DEFAULT = 16
 
 # ray casting
@@ -54,8 +68,19 @@ comptime CHUNK_MASK = CHUNK_SIZE - 1           # CHUNK_SIZE - 1 (bit mask)
 comptime CHUNK_SPHERE_RADIUS: Float64 = 27.712812921102035  # 16 * sqrt(3)
 
 # world height (vertical chunks per column; columns are infinite in x/z)
-comptime WORLD_H = 12
-comptime WORLD_BY = WORLD_H * CHUNK_SIZE       # 384
+comptime WORLD_H = 18                       # 18 chunks = 576 blocks
+comptime WORLD_BY = WORLD_H * CHUNK_SIZE    # 576
+
+# world depth: the generated terrain band is shifted UP by this many
+# blocks, so the surface sits higher while y=0 (unbreakable bedrock)
+# stays the world floor. Everything below sea level is deep underground:
+# solid stone with the full cave system carved through it.
+comptime TERRAIN_Y_SHIFT = 64
+
+# dry-land floor for spawn selection: a column's surface must be at least
+# this high to count as dry land (keeps the original margin above the
+# WATER_LINE, now shifted along with the terrain band)
+comptime SPAWN_DRY_SURFACE = 6 + TERRAIN_Y_SHIFT
 
 # camera
 comptime ASPECT_RATIO: Float64 = 1.7777777777777777  # 1600 / 900
@@ -121,6 +146,35 @@ comptime GRAVITY: Float64 = 32.0        # blocks / second^2
 comptime JUMP_SPEED: Float64 = 9.0      # ~1.27 block jump apex
 comptime MAX_FALL_SPEED: Float64 = 50.0 # terminal velocity cap
 
+# ---- Minecraft-style block interaction ----
+# LEFT mouse: HOLD to dig. Each block type has its own break time (like
+# Minecraft's hardness table): the crack overlay on the targeted block
+# fills over break_time seconds, then the block pops and digging starts
+# on the next target. Releasing the button or moving the aim to a
+# different block resets the progress, exactly like Minecraft.
+#
+# Times are Minecraft's authentic bare-hand mining values for the soft,
+# organic blocks. STONE uses 2.25 s instead of bare-hand 7.5 s: this game
+# has no tools/inventory, and the "with a basic pickaxe" time keeps the
+# iconic dig-rhythm without an unbreakable-feeling pause.
+comptime BREAK_TIME_SAND: Float64 = 0.75
+comptime BREAK_TIME_GRASS: Float64 = 0.9
+comptime BREAK_TIME_DIRT: Float64 = 0.75
+comptime BREAK_TIME_STONE: Float64 = 2.25
+comptime BREAK_TIME_SNOW: Float64 = 0.25
+comptime BREAK_TIME_LEAVES: Float64 = 0.35
+comptime BREAK_TIME_WOOD: Float64 = 3.0
+
+# RIGHT mouse: place the selected block against the targeted face;
+# HOLDING the button re-places at Minecraft's rate (4 blocks / second)
+comptime PLACE_REPEAT_MS: Float64 = 250.0
+
+# crack overlay stages (like Minecraft's destroy_stage_0..9 textures)
+comptime BREAK_STAGE_MAX = 10
+
+# the bottom layer of the world is unbreakable bedrock (like Minecraft)
+comptime BEDROCK_Y = 0
+
 # colors
 comptime BG_COLOR_R: Float64 = 0.58
 comptime BG_COLOR_G: Float64 = 0.83
@@ -135,14 +189,16 @@ comptime SNOW = 5
 comptime LEAVES = 6
 comptime WOOD = 7
 
-# terrain levels -- unchanged (surface banding: the top voxel of each
-# column is classified by its dithered height ry):
-#   sand < 9 <= grass < 56 <= dirt < 72 <= stone < 180 <= snow
-comptime SNOW_LVL = 180
-comptime STONE_LVL = 72
-comptime DIRT_LVL = 56
-comptime GRASS_LVL = 9
-comptime SAND_LVL = 8
+# terrain levels -- surface banding: the top voxel of each column is
+# classified by its dithered height ry. The thresholds are the original
+# ones lifted by TERRAIN_Y_SHIFT (they live in absolute world Y, and the
+# whole terrain band moved up with the depth update):
+#   sand < 73 <= grass < 120 <= dirt < 136 <= stone < 244 <= snow
+comptime SNOW_LVL = 180 + TERRAIN_Y_SHIFT
+comptime STONE_LVL = 72 + TERRAIN_Y_SHIFT
+comptime DIRT_LVL = 56 + TERRAIN_Y_SHIFT
+comptime GRASS_LVL = 9 + TERRAIN_Y_SHIFT
+comptime SAND_LVL = 8 + TERRAIN_Y_SHIFT
 
 # tree settings (trees grow on grass below DIRT_LVL only)
 comptime TREE_PROBABILITY: Float64 = 0.02
@@ -152,12 +208,14 @@ comptime TREE_H_WIDTH = TREE_WIDTH // 2
 comptime TREE_H_HEIGHT = TREE_HEIGHT // 2
 
 # water
-comptime WATER_LINE: Float64 = 5.6
+# (WATER_LINE follows the terrain band: sea level ~70, with the deep
+#  underground below it reaching down to the bedrock floor at y = 0)
+comptime WATER_LINE: Float64 = 5.6 + Float64(TERRAIN_Y_SHIFT)
 comptime WATER_AREA = 7680  # water quad span in blocks (follows the camera)
 
 # cloud
 comptime CLOUD_SCALE = 25               # blocks per cloud cell
-comptime CLOUD_HEIGHT = 448             # above the tallest terrain (384)
+comptime CLOUD_HEIGHT = WORLD_BY + 64    # above the tallest terrain (560)
 comptime CLOUD_GRID = 1536              # noise cells per side of the layer
 comptime CLOUD_REBUILD_DIST = 8000      # rebuild layer when the player
                                         # strays this far from its center
@@ -172,3 +230,13 @@ comptime SDL_SCANCODE_S = 22
 comptime SDL_SCANCODE_W = 26
 comptime SDL_SCANCODE_SPACE = 44
 comptime SDL_SCANCODE_ESCAPE = 41
+comptime SDL_SCANCODE_F11 = 68               # fullscreen toggle hotkey
+
+# number-row scancodes (block hotbar selection, keys 1..7)
+comptime SDL_SCANCODE_1 = 30
+comptime SDL_SCANCODE_2 = 31
+comptime SDL_SCANCODE_3 = 32
+comptime SDL_SCANCODE_4 = 33
+comptime SDL_SCANCODE_5 = 34
+comptime SDL_SCANCODE_6 = 35
+comptime SDL_SCANCODE_7 = 36

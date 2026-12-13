@@ -220,7 +220,7 @@ Honesty about what was NOT changed matters as much as the changes:
 
 ```
 ./build.sh                # or: make
-VKE_STREAM_TEST=1 ./build/minecraft      # expect: 14x PASS + ALL CHECKS PASSED
+VKE_STREAM_TEST=1 ./build/minecraft      # expect: 20x PASS + ALL CHECKS PASSED
 VKE_BENCH=1 VKE_BENCH_R=8 ./build/minecraft
 ```
 
@@ -233,3 +233,72 @@ meshing: ... 668 non-empty chunks, 12259398 vertices = 4909548 surface
 heights: min=3 max=101 mean=46.16254190095156
 solid voxels: 11186864  carved (cave) voxels: 2474294
 ```
+
+(Those numbers are the PRE-UPDATE baseline from the 384-tall world;
+the height/depth update below intentionally changes them — see the
+new fingerprint in the update section.)
+
+## Update: random worlds, taller mountains, real depth, Minecraft mechanics
+
+A follow-up change set on top of the refactor (gameplay-affecting, not
+behavior-preserving):
+
+1. **Random seed per game instance.** `resolve_seed` now draws from the
+   new `vke_seed_random()` C shim entry (8 bytes of /dev/urandom, with a
+   time^clock^pid splitmix64 fallback, clamped to a nonzero positive
+   Int) whenever `VKE_SEED` is unset. The old fixed default (16) only
+   remains the fallback if even the shim call fails. Verified: two
+   bench runs without VKE_SEED produce different seeds/worlds; two runs
+   WITH VKE_SEED are byte-identical.
+
+2. **World height: 384 -> 576 (12 -> 18 vertical chunks).** The old
+   `MAX_TERRAIN_H = 372` clamp flattened any ridge above y=372 into
+   mesas. With the cap raised to 560 (and the ridge amplitude math
+   unchanged, topping out ~542 pre-shift), peaks keep their natural
+   shape. Bench seed 16 radius 24 now reports max height 483 with no
+   column pinned at the cap.
+
+3. **World depth via `TERRAIN_Y_SHIFT = 64`.** The whole terrain band
+   (surface heights, band thresholds SNOW/STONE/DIRT/GRASS/SAND_LVL,
+   WATER_LINE, cloud height, spawn dry-land floor) is lifted 64 blocks
+   inside `settings`/`get_height`, so sea level sits at ~70, the ocean
+   floor at ~67, and the cave carver's y=5..surface-9 band now spans
+   100+ blocks of deep stone below land. The band constants were
+   shifted, not retuned, so relative biome structure is unchanged.
+
+4. **Minecraft-style block interaction.** `world.set_voxel` /
+   `switch_mode` are replaced by a per-frame interaction update:
+   - `world.update_interaction(bits, lheld, rheld, delta_ms, player_feet)`
+     driven from main.mojo every frame while the menu is closed.
+   - LMB hold-to-dig with per-type break times
+     (`voxel_handler.break_time_for`); progress resets when the aim
+     moves or the button releases (Minecraft rule); the crack overlay
+     (new `shaders/crack.vert/frag`, procedural 16x16 destroy-stage
+     pattern on the marker cube through a new "crack" pipeline) renders
+     `break_progress`.
+   - RMB places the selected block against the hit face and auto-places
+     every 250 ms while held (the repeat window restarts only after a
+     placement attempt — an early bug reset it every held frame, caught
+     by the new stream-test check).
+   - Placement that would intersect the player AABB is refused
+     (`_cell_hits_player`), like Minecraft.
+   - y=0 is unbreakable bedrock.
+   - Keys 1..7 select the block in hand (`world.select_block`); the
+     always-on HUD (hotbar + dig bar, `ui.build_hud`/`render_hud`) is a
+     second mesh on the menu's ui pipeline, rebuilt only when the
+     displayed state changes.
+
+   The stream test grew from 14 to 20 checks: place/remove against the
+   ray-cast hit, player-overlap refusal, half-break-time intact,
+   progress accumulation, reset on release, break at full time,
+   unbreakable bedrock, and the press + auto-repeat placement cadence
+   (exactly 2 blocks over 20 held frames).
+
+   New fingerprint for seed 16, radius 8 (576-tall world, depth shift):
+
+   ```
+   meshing: ... 1246 non-empty chunks, 24483366 vertices = 4909338 surface
+              + 19574028 cave
+   heights: min=67 max=165 mean=110.16254190095155
+   solid voxels: 25371575  carved (cave) voxels: 7229487
+   ```

@@ -8,11 +8,18 @@ procedurally generated world** (see the next section).
 
 Controls: **WASD + mouse + SPACE (jump)** in the default walk mode
 (with gravity and block collision — see below); **F** toggles the
-original free-fly camera (**WASDQE** + mouse); left mouse removes a voxel,
-right mouse switches remove/add mode. **ESC opens the settings menu**
-(render-distance slider + RESUME + EXIT GAME) and pauses the player;
-quitting happens through the menu's EXIT GAME button or the window close
-button — ESC no longer quits the game.
+original free-fly camera (**WASDQE** + mouse). Block interaction works
+like Minecraft: **hold the LEFT mouse button to dig** the targeted block
+(each block type has its own break time and grows a crack overlay),
+**press/hold the RIGHT mouse button to place** the selected block against
+the face you are looking at (holding auto-places at Minecraft's 4
+blocks/s), and **keys 1-7 pick the block in hand** (the hotbar at the
+bottom of the screen shows the selection). **F11 toggles fullscreen**
+(borderless desktop) at any time, like Minecraft. **ESC opens the
+settings menu** (render-distance slider, GUI-scale slider, a Window row
+with WINDOWED / MAXIMIZED / FULLSCREEN buttons, RESUME and EXIT GAME)
+and pauses the player; quitting happens through the menu's EXIT GAME
+button or the window close button — ESC no longer quits the game.
 
 ```
 Python + moderngl + pygame + numba + PyGLM + opensimplex
@@ -24,6 +31,48 @@ Mojo + Vulkan + SDL2  (all game logic in Mojo; a thin C shim performs the
                        through Mojo 1.0's std.ffi external_call FFI)
 ```
 
+## Random worlds, taller mountains, real depth + Minecraft block mechanics
+
+This update changes four things about how worlds and block interaction
+behave:
+
+* **A different random world on every launch.** With no `VKE_SEED` set,
+  the game now draws a fresh seed from `/dev/urandom` (falling back to a
+time/clock/pid mix run through splitmix64 — `vke_seed_random` in
+  `shim/sdl_shim.c`) instead of reusing the fixed default seed 16, so
+  every game instance explores a new world. The seed is printed at
+  startup; `VKE_SEED=<int>` reproduces any world you liked.
+* **Taller mountains (no flat-topped mesas).** The world grew from 384
+  to **576 blocks tall** (18 vertical chunks). The old generator clamped
+  terrain at y=372, so sharp alpine ridgelines ran into the ceiling and
+  came out as flat mesa tops. The clamp is now y=560 while the natural
+  ridge amplitudes top out around y~540 — peaks keep their natural shape
+  all the way up.
+* **Real depth below the surface.** The whole terrain band is lifted by
+  64 blocks (`TERRAIN_Y_SHIFT`): sea level is now ~70 (ocean floor ~67)
+  and every column carries 60+ blocks of deep, cave-riddled stone under
+  the surface down to the **unbreakable bedrock floor at y=0** (like
+  Minecraft — hold LMB on it all day, it never cracks or pops).
+* **Minecraft-style digging and placing** (`world.update_interaction`):
+  * **LMB hold-to-dig** with per-block break times — sand/dirt 0.75 s,
+    grass 0.9 s, snow 0.25 s, leaves 0.35 s, wood 3.0 s, stone 2.25 s
+    (Minecraft's bare-hand times for the soft blocks; stone uses the
+    "basic pickaxe" time since this game has no tools). A **crack
+    overlay** (new `shaders/crack.vert/frag` + pipeline) grows on the
+    block through 10 destroy stages, like Minecraft's destroy_stage
+    textures. Moving the aim to another block or releasing the button
+    resets the progress, exactly like Minecraft; after a block pops,
+    holding continues into the next one.
+  * **RMB place** against the targeted face, with hold-to-auto-place at
+    Minecraft's 4 blocks/second; a placement that would intersect the
+    player's own body is refused (Minecraft will not entomb you).
+  * **Hotbar**: keys 1-7 select the block to place (sand, grass, dirt,
+    stone, snow, leaves, wood); an always-on HUD at the bottom of the
+    screen shows the 7 slots, the selection and a dig progress bar.
+  * The selection outline always sits on the block under the crosshair
+    (red frame, `voxel_marker`), with the crack overlay layered on top
+    while digging.
+
 ## Infinite world update (streamed terrain + settings menu)
 
 The previous iteration generated a finite 1536 x 384 x 1536 island at
@@ -33,7 +82,8 @@ world that streams around the player**, plus an **ESC settings menu**:
 * **No world edge.** The radial island falloff is replaced by a
   low-frequency continent/ocean mask (~1.6 km wavelength): walking any
   direction crosses endless coastlines, continents, mountain ranges
-  (still up to y=372 with snow caps), rivers and cave systems. Terrain
+  (ridgelines up to ~y=480+, natural peaks — never clamped flat; snow
+  caps above y=244), rivers and cave systems. Terrain
   height is a pure function of (seed, x, z), so the world is identical
   no matter when a chunk is generated.
 * **Per-column determinism.** The old generator consumed one global RNG
@@ -43,7 +93,7 @@ world that streams around the player**, plus an **ESC settings menu**:
   headless stream test (a column is unloaded, regenerated and compared
   byte-for-byte).
 * **Streamed voxel storage** (`src/worldgrid.mojo`). The flat 905M-voxel
-  world array is gone. Chunk columns (32 x 384 x 32) live in a pool
+  world array is gone. Chunk columns (32 x 576 x 32) live in a pool
   addressed by an open-addressing (cx, cz) hash table; each column
   stores voxel bytes only up to its local terrain maximum (air above is
   implicit, and player builds above the stored range grow the
@@ -160,7 +210,7 @@ world that streams around the player**, plus an **ESC settings menu**:
   `VKE_STREAM_TEST=1` runs a full headless integration test of the
   streaming pipeline: spawn loading, voxel lookups vs `get_height`,
   regeneration determinism, a 260-frame streaming walk with unload
-  accounting, and ray-cast voxel edits — prints PASS/FAIL per check.
+  accounting, and ray-cast voxel edits + Minecraft dig/place rules — prints PASS/FAIL per check.
   The visual checks (menu layout, terrain, water/clouds, ESC open/close,
   slider + RESUME + EXIT interactions) were captured under Xvfb +
   lavapipe using the `VKE_SNAP` + `VKE_AUTO_*` hooks below.
@@ -731,6 +781,227 @@ in the top rows (its sky-matching auto-detection defaults to RGBA and
 will misorder channels, turning brown dirt into "navy" and the red
 marker into "blue").
 
+## Sixth pass: cross-hair, dig/place freeze, distant see-through holes
+
+User report (three issues): *(1) block selection is buggy and
+inconsistent — a cross-hair in the centre of the frame would fix it;*
+*(2) after moving around the world for a bit, trying to break or place
+a block freezes and then crashes the game; (3) at slightly further
+distances some blocks are not rendered at all, or only partially
+rendered, letting you see through the world.*
+
+**1 — Cross-hair at the exact interaction point** (`src/ui.mojo`,
+`build_hud`). The dig/place ray (`voxel_handler.ray_cast`) always
+started at the camera and followed `cam.forward` — geometrically the
+exact centre of the screen — but nothing marked that point, so aiming
+was guesswork and targeting *felt* buggy. The HUD now draws a
+Minecraft-style plus (white bars over a soft dark shadow) at the exact
+framebuffer centre: the ray origin the interaction is calculated from.
+Verified in pixels on a `VKE_SNAP` dump: an 8-px bright plus centred on
+(640, 360) of a 1280x720 frame.
+
+**2 — Freeze/crash when breaking or placing after moving around.**
+This was a real deadlock, reproduced deterministically under the
+lavapipe software rasterizer with the new `VKE_HOLD_LMB` injection
+hook: the OLD build freezes at the exact moment a dig starts (2 trace
+lines in 55 s, zero frames advancing), the fixed build digs at 50+ fps.
+Root cause, in the C shim (`shim/vk_shim.c`):
+
+* `vke_mesh_replace_unsync` (used by the HUD/menu meshes, which are
+  rebuilt DURING command-buffer recording) hit its GROW path whenever
+  the vertex buffer needed to become larger — and growing called
+  `vkWaitForFences(frame_fence, UINT64_MAX)`. During recording the
+  fence is in the RESET state (it was reset by `vke_begin_frame` and is
+  only signaled by the upcoming `vkQueueSubmit`), so the wait can never
+  return: **deadlock**. The trigger is exactly "hold LMB to break a
+  block": the first frame of digging makes the HUD mesh grow (the dig
+  progress bar appears), freezing the game mid-interaction.
+* The same hazard existed whenever `vke_begin_frame` returned 0 after
+  a swapchain out-of-date event (resize/minimize/alt-tab): the fence
+  had been reset, no submit would ever signal it, and the next frame's
+  wait — or the next mesh free/replace — blocked forever.
+* `vke_mesh_free` waited on the fence unconditionally (same hazard).
+
+Fixes: a single `wait_frame_if_in_flight()` helper waits only while a
+frame is *provably* in flight (`g_gpu_busy`); `vke_begin_frame` resets
+the fence only AFTER a successful image acquire (a skipped frame leaves
+it signaled); swapchain recreation no longer `fatal()`s on a minimized
+window — the game skips frames and retries; failed acquires/presents
+recover on the next frame. As belt-and-braces the mesh vertex arena was
+rewritten from one global first-fit free list (O(nodes) scan per
+allocation, fragmentation-prone under streaming churn) to **O(1)
+size-class buckets** (29 classes, 256 B .. 4 MiB; alloc = LIFO pop or
+bump, free = push — and the class slack absorbs mesh growth without
+buffer re-allocation), and the mesh table grew from 65,536 to 262,144
+slots (at render distance 32 the streamed world holds ~35-45k mesh
+handles; exhaustion made chunks silently stop rendering — holes).
+
+**3 — See-through holes at slightly further distances.** Two causes:
+
+* *Chunk-border faces misfiled into the cave stream*
+  (`src/meshes/chunk_mesh_builder.mojo`, `_is_sky`). Border faces of a
+  chunk have their AIR CELL in the *neighboring* column, but the
+  surface/cave classification clamped that cell into the CENTER
+  column's heightmap. On steep terrain across a chunk border a whole
+  cliff face could be classified as "cave interior" — which is only
+  drawn while the camera is underground — so above ground the face was
+  simply missing: a see-through hole in the world at the border.
+  `MeshNeighborhood` now carries the four edge-neighbor heightmaps and
+  `_is_sky` classifies against the air cell's OWN column. Verified by
+  an A/B `VKE_BENCH` on seed 12345 (radius 24): identical total vertex
+  count, but 123,204 border faces change stream — the misfiled ones
+  (both directions: real holes closed, hidden faces un-drawn).
+* *The half-render fade band visible through.* Terrain past the
+  render-distance cutoff was drawn translucent (the anti-pop fade) out
+  to cutoff + 96 blocks, but the fog only reached full opacity at the
+  END of that band — so at the cutoff you looked through half-faded
+  terrain into the sky. `world.fog_cap_blocks()` now caps the fog at
+  the CUTOFF itself (Minecraft-style horizon: fog fully opaque at the
+  render distance; the fade band and the mesh-hysteresis rings hide
+  entirely behind it, so chunk pop-in stays hidden and the fog wall
+  still never pulses on chunk crossings).
+
+Also added while diagnosing: `VKE_TRACE=3` per-phase frame timing
+(events/player/world/interaction/pipes/render), `VKE_HOLD_LMB="from,to"`
+deterministic hold-to-dig injection, and `VKE_ARENA_STATS=1` allocator
+diagnostics — all env-gated, zero cost when off.
+
+## Seventh pass: off-by-one targeting, mouse capture on resume
+
+User report (two issues): *(1) the target calculation from the cross-hair
+is consistently off by one or more blocks; (2) the mouse capture when
+resuming the game from the ESC menu doesn't work.*
+
+**1 — The ray hit the wrong voxel** (`src/voxel_handler.mojo`,
+`ray_cast`). The DDA had two defects, both found by simulating the exact
+algorithm against a floor-based reference Amanatides-Woo traversal over
+20,000 randomized casts (522 mismatches before, 0 after):
+
+* *The start cell truncated instead of flooring.* `Int(x1)` rounds
+  toward zero, so at every NEGATIVE fractional eye coordinate the
+  traversal began in the cell one step toward +x/+z — and since the
+  boundary crossing distances were already floor-based (`fract` is
+  `x - floor(x)`), the *entire walk* on that axis stayed shifted by one
+  cell: every candidate cell was the cell NEXT TO the one the ray was
+  actually in. Half of the infinite world (x < 0 or z < 0) targeted one
+  block off — two negative axes = off diagonally ("one or more
+  blocks"). `Int(floor(x1))` fixes it.
+* *The loop guard skipped cells near the ray's end.* The old
+  `while not (max_x > 1 and max_y > 1 and max_z > 1)` condition looks at
+  the NEXT boundary crossings — but a cell that was ENTERED at t <= 1
+  whose exit crossing already lay past `MAX_RAY_DIST` was never checked
+  at all. Blocks up to about one voxel short of full reach could not be
+  targeted. The loop now tracks the current cell's entry time
+  (`t_enter`) and iterates while `t_enter <= 1.0` — the textbook
+  Amanatides-Woo formulation. Also hardened: a zero-direction axis now
+  pins its `max_*` to `BIG_T` (an exactly-integer origin with a zero
+  component made `max = 0`, "stepping" in place with `Int(0)` and, on
+  hit, a degenerate `(0,0,0)` face normal).
+
+Both regressions are pinned in the stream test: standing at a negative
+fractional position and looking straight down must select the block
+directly under the eye, and a block whose entry is at ~5.8 of the 6-block
+reach (exit at 6.8) must be targeted. The OLD code fails both checks on
+this build's git-tracked state; the fixed code passes the full suite
+(25 checks).
+
+**2 — Resuming via the menu's RESUME button left the pointer free**
+(`src/main.mojo`). The menu state and the SDL pointer mode were only kept
+in sync on the ESC-key path: `ui.handle()` closes the menu directly when
+the RESUME button is clicked, but nothing re-enabled SDL's relative
+mouse mode — the game came back with the OS cursor visible and free, and
+no mouse capture (look was dead until the menu was toggled again by
+ESC). The loop now mirrors `ui.open` into `ui_menu_mode` and syncs the
+shim (`vke_set_ui_mode`) from ONE place every frame, covering both the
+ESC and the RESUME-button paths; after re-grabbing, one relative-delta
+drain drops whatever SDL queued during the switch so the view cannot
+snap. `vke_set_ui_mode` logs mode changes to stderr, which made the fix
+directly observable in an Xvfb + lavapipe trace run
+(`VKE_AUTO_ESC="30,90"` + `VKE_AUTO_CLICK=60` on the RESUME button:
+mode `game -> menu -> game -> menu` at frames 30 / 60 / 90, 1,770
+frames rendered with no crash).
+
+## Eighth pass: see-through holes at distance, thin black selection box, maximize/fullscreen
+
+User report (three issues): *(1) at large distances, some blocks have
+missing faces leading to being able to see through the world; (2) the
+selection box doesn't always show clearly, or at all on some edges of
+blocks — and change the outline from bold red to a thin black one; (3)
+add options to maximise and full-screen the game window.*
+
+**1 — Caves were breaching cliff faces sideways** (`src/terrain_gen.mojo`).
+Found with a purpose-built ground-truth audit (`VKE_SKY_AUDIT=1`, see
+below): on some seeds the mesher had **453,478 faces** whose air cell is
+reachable from the open sky filed into the **cave stream** — the vertex
+stream that is intentionally *not drawn while the camera is above
+ground* (the two-stream design assumes caves are sealed behind an
+8-block crust so skipping them is visually lossless). The crust,
+however, was sealed **vertically only**: a carved cave that ran into a
+steep cliff — terrain height stepping 9+ blocks between neighboring
+columns, e.g. across a ravine — opened *sideways* through the cliff
+wall, and the entire cave interior behind that mouth was invisible
+above ground: see-through holes in mountainsides, most visible on
+distant silhouettes (2,007 breach cells on seed 31337; seed 16/42/777
+have none, which is why the bug is seed-dependent). The fix is the
+**horizontal crust seal**: a carve cell is only carved when *all 9
+columns of its 3x3 block-neighborhood* have their surface 8+ blocks
+above it (`carve_top = min-of-3x3-surfaces - 8`, phase A2 of
+`generate_column`). Flat terrain carves exactly as before (the minimum
+is the own surface); near cliffs the carve band tightens and caves can
+no longer open through walls. The border ring of the 3x3 map comes
+from the *pure* `get_height()` (a function of seed + world
+coordinates), so generation stays deterministic and order-independent
+(the stream test's regeneration check still passes). Re-audited on six
+seeds after the fix: **0 misfiled faces, 0 missing faces** everywhere;
+bench: surface stream byte-identical, cave stream 1% smaller, terrain
+generation ~4% slower.
+
+The audit itself is kept as a headless mode (`VKE_SKY_AUDIT=1`,
+`VKE_AUDIT_N=<columns per side>`, optional `VKE_SEED`): it generates a
+region exactly like the game, flood-fills every air cell reachable
+from the open sky over the *actual* voxel data, builds every chunk mesh
+through the real mesher, decodes both vertex streams' packed face
+records, and cross-checks that every sky-reachable solid/air face is
+present and in the surface stream — a one-command regression test for
+this whole class of bug.
+
+**2 — The selection box is now a thin black Minecraft-style wireframe**
+(`shaders/voxel_marker.*`, `meshes/cube_mesh.mojo`,
+`world_objects/voxel_marker.mojo`, `vk_shim.c`). The old marker was a
+textured cube (frame.png) whose border *pixels* thinned out and dropped
+out at grazing angles — texture-sampled borders alias to nothing when
+the face compresses on screen, so "some edges" vanished. It is now 12
+LINE-primitives (a new `VKE_PIPE_LINES` pipeline flag →
+`VK_PRIMITIVE_TOPOLOGY_LINE_LIST`, `LineCubeMesh`, 24 vertices) drawn
+as a 1-px black wireframe inflated 0.2% (0.002 blocks, like
+Minecraft's `selectionBox.grow(0.002)`): geometry lines cannot drop
+out, keep a constant screen width at any angle, and depth-testing
+still hides edges buried against solid neighbours exactly like
+Minecraft. The dig-crack overlay (destroy stages) is unchanged.
+Verified in pixels on `VKE_SNAP` dumps: long clean horizontal+vertical
+black line runs around the targeted block, zero red pixels.
+
+**3 — Window mode options** (`shim/sdl_shim.c`, `vk.mojo`, `ui.mojo`,
+`main.mojo`). The ESC settings menu now has a **Window row** with three
+segmented buttons — WINDOWED / MAXIMIZED / FULLSCREEN (the live mode
+highlighted green) — and **F11 toggles fullscreen** at any time (also
+in the menu), like Minecraft. Fullscreen is *borderless desktop*
+fullscreen (`SDL_WINDOW_FULLSCREEN_DESKTOP`: no display-mode change,
+instant toggle back); the pre-fullscreen windowed size is remembered
+and restored. The choice persists in `options.txt`
+(`window_mode=0/1/2`; `VKE_WINDOW_MODE=<0/1/2>` pins it for a run).
+On compositors without a window manager (bare X11/kiosks/Xvfb CI) the
+window is additionally resized explicitly, since the WM messages a
+window manager would act on go unheard there. The swapchain follows
+the new window size on its own: `vke_begin_frame` polls the live
+drawable size every frame and recreates the swapchain eagerly on a
+change (in addition to the existing OUT_OF_DATE handling), and the
+projection aspect, cull frustum and menu layout are re-derived from
+the live extent. Verified end-to-end under Xvfb: startup
+`VKE_WINDOW_MODE=2` → 1920x1080 swapchain, ESC-menu WINDOWED click →
+back to the remembered 800x450, F11 mid-game → fullscreen; the frame
+counter shows no stall or crash across the switches.
+
 ## Headless / software-rasterizer verification recipe
 
 On a machine without a GPU (and without root), this exact setup works:
@@ -757,7 +1028,10 @@ installed by `./build.sh`).
   sky is visible).
 * `VKE_TRACE=1` — print the player state (position, velocity, on-ground,
   fly mode) every 30 frames; `VKE_TRACE=2` — every frame (verbose physics
-  debugging). Used to verify the collision physics headlessly: the
+  debugging); `VKE_TRACE=3` — also print per-phase frame timings
+  (events / world streaming / interaction / pipes / render, in ms — the
+  render phase includes the in-flight frame's GPU wait, so it pinpoints
+  freezes like the mesh-fence deadlock). Used to verify the collision physics headlessly: the
   jump cycle (9 b/s, 32 b/s^2 gravity) and 96 blocks of terrain walked
   with injected W+SPACE were traced this way. With tracing on, the
   physics also self-checks every frame: if the resolved AABB ever sits
@@ -770,6 +1044,14 @@ installed by `./build.sh`).
 * `VKE_MOUSE="dx,dy,nf"` — deterministic *mouse-motion* injection:
   reports (dx, dy) for the first nf frames then zero (camera-look
   reproduction: e.g. `VKE_MOUSE="0,500,1"` pitches the view down ~57°).
+* `VKE_HOLD_LMB="from,to"` — deterministic *button hold* injection:
+  reads the LEFT mouse button as held for event polls (from, to] — the
+  hold-to-dig path (break-progress accumulation + the HUD dig bar).
+  This hook reproduced the dig-time freeze: the OLD build hangs the
+  moment the bar makes the HUD mesh grow during command recording.
+* `VKE_ARENA_STATS=1` — mesh vertex-memory allocator diagnostics on
+  stderr (free nodes per size class, total allocs/frees, arena blocks),
+  printed every ~2 s while meshes are freed.
 * `VKE_CLICK="30,31r"` — deterministic *button* injection for headless
   interaction tests: injects a left (or `r`-suffixed right) click when
   the n-th event poll happens, e.g.
@@ -797,12 +1079,19 @@ installed by `./build.sh`).
 * `VKE_UI_SCALE=<percent>` — startup GUI-scale multiplier for the ESC
   menu (100 = the monitor auto-scale, 150 = 1.5x it; clamped to
   50..300). The menu's GUI Scale slider overrides it live.
-* `VKE_SEED=<int>` — world seed (default 16). Different seeds explore
-  different infinite worlds; the active seed is printed at startup.
+* `VKE_SEED=<int>` — pin the world seed for reproduction. UNSET (the
+  default) draws a fresh random seed at every launch, so each game
+  instance is a new world; the seed in use is printed at startup and
+  by `VKE_BENCH` (feed it back through VKE_SEED to revisit that world).
+* `VKE_NO_HUD=1` — skip the in-game hotbar/dig HUD (debug isolation),
+  like VKE_NO_MARKER / VKE_NO_WATER and friends.
 * `VKE_STREAM_TEST=1` — headless integration test of the streaming
   world (no window/GPU): spawn loading, voxel lookups, regeneration
-  determinism, a 260-frame streaming walk with unload accounting, and
-  ray-cast edits; prints PASS/FAIL per check and exits nonzero on
+  determinism, a 260-frame streaming walk with unload accounting,
+  ray-cast voxel edits and the Minecraft interaction rules (hold-to-dig
+  timing + progress reset, placement against the hit face, the
+  player-overlap refusal, bedrock, hold-RMB auto-place cadence);
+  prints PASS/FAIL per check and exits nonzero on
   failure.
 * `VKE_BENCH_R=<chunks>` — region radius for `VKE_BENCH=1` (default 32).
 * `VKE_AUTO_ESC=<frame>` / `VKE_AUTO_CLICK=<frame>` with
@@ -826,12 +1115,26 @@ installed by `./build.sh`).
 * `VKE_STREAM_TEST=1` — headless integration test (the live regression
   tripwire): preloads the streamed world, checks grid lookups and
   regeneration determinism, walks 1,560 blocks under the streaming
-  budgets, and ray-casts a remove/add voxel edit. Prints PASS/FAIL per
-  check and exits nonzero on failure.
+  budgets, and exercises the Minecraft block mechanics (hold-to-dig
+  break timing, progress reset on release/re-aim, place against the
+  hit face, player-overlap refusal, unbreakable bedrock, hold-RMB
+  auto-place). Prints PASS/FAIL per check and exits nonzero on failure.
 * `VKE_BENCH=1` — headless world-build benchmark (no window, no GPU):
-  builds terrain + all chunk meshes and prints timings, world statistics
-  and draw-load bounds, then exits. Both modes live in
-  `src/headless.mojo`.
+  generates + meshes a finite region and reports the same statistics as
+  the old fixed-world bench (`VKE_BENCH_R=<radius>` region).
+* `VKE_SKY_AUDIT=1` — headless mesh/visibility audit (no window):
+  flood-fills every air cell reachable from the open sky over the
+  actual voxel data, builds every chunk mesh through the real mesher
+  and verifies every sky-reachable face is present and in the surface
+  stream (the regression test for the see-through cliff-mouth bug;
+  `VKE_AUDIT_N=<2..12>` sets the region size in columns per side).
+* `VKE_WINDOW_MODE=<0|1|2>` — pin the window mode for a run (0 =
+  windowed, 1 = maximized, 2 = borderless desktop fullscreen);
+  otherwise the persisted `options.txt` value set through the ESC menu
+  (or the F11 hotkey) applies.
+
+  All headless modes (`VKE_STREAM_TEST`, `VKE_BENCH`, `VKE_SKY_AUDIT`)
+  live in `src/headless.mojo` and run before any window is opened.
   (The old `tools/mesh_equivalence_test.mojo` verified the mesher
   against the pre-streaming fixed world; it stopped compiling with the
   infinite-world rewrite and was removed.)

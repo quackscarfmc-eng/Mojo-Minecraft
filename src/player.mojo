@@ -30,7 +30,7 @@ from settings import (
     PLAYER_SPEED, MOUSE_SENSITIVITY,
     WALK_SPEED, GRAVITY, JUMP_SPEED, MAX_FALL_SPEED,
     PLAYER_HW, PLAYER_HEIGHT, EYE_HEIGHT,
-    CHUNK_SIZE, WORLD_H, CHUNK_SHIFT, WORLD_BY,
+    CHUNK_SIZE, WORLD_H, CHUNK_SHIFT, WORLD_BY, SPAWN_DRY_SURFACE,
     SDL_SCANCODE_W, SDL_SCANCODE_S, SDL_SCANCODE_A, SDL_SCANCODE_D,
     SDL_SCANCODE_Q, SDL_SCANCODE_E, SDL_SCANCODE_F, SDL_SCANCODE_SPACE,
 )
@@ -194,8 +194,10 @@ struct Player(ImplicitlyCopyable):
                         and top_id != STONE and top_id != SNOW:
                         continue
                     # dry land only: at/below the water line the spawn would
-                    # start submerged (ocean floor / river bed)
-                    if surface <= 6:
+                    # start submerged (ocean floor / river bed). The floor
+                    # follows the terrain band (sea level moved up with the
+                    # world-depth update, see settings.SPAWN_DRY_SURFACE)
+                    if surface <= SPAWN_DRY_SURFACE:
                         continue
                     # two blocks of headroom (the AABB is 1.8 tall)
                     if surface + 2 > WORLD_BY - 1:

@@ -17,10 +17,19 @@
 #     identical no matter when or in what order a column is generated.
 #
 #  3. COLUMN-MAJOR GENERATION (kept). Terrain is generated one chunk
-#     COLUMN (32 x 384 x 32) at a time into the column's own buffers: the
+#     COLUMN (32 x 576 x 32) at a time into the column's own buffers: the
 #     height pass and the cave-noise lattice are computed once and shared
-#     by all 12 vertical chunks. Cave carving still uses the step-4
+#     by all 18 vertical chunks. Cave carving still uses the step-4
 #     lattice trilinear field (~1/100 of the per-voxel noise3 calls).
+#
+# HEIGHT/DEPTH UPDATE: the whole terrain band is lifted by
+# TERRAIN_Y_SHIFT (settings.mojo) inside get_height(). The surface moves
+# up (sea level ~70, ocean floor ~67) and the world below it gains real
+# DEPTH -- the cave carver's y=5..surface-9 band now spans ~100+ blocks
+# of deep stone instead of ~40 -- while MAX_TERRAIN_H rose from 372 to
+# 560 so mountain ridges keep their natural peaks instead of clipping
+# flat against the old 372-block ceiling (the 576-tall world leaves
+# tree headroom above the new cap).
 #
 # Everything is budgeted and streamed from world.mojo; a column costs
 # roughly half a millisecond on a modern CPU.
@@ -28,9 +37,10 @@
 from std.math import sqrt, pow
 
 from noise import NoiseState, noise2, noise3, rand01
+from mem import mem_malloc_i32, mem_free
 from settings import (
     CHUNK_SIZE, CHUNK_AREA, CHUNK_VOL,
-    CHUNK_SHIFT, CHUNK_MASK, WORLD_H,
+    CHUNK_SHIFT, CHUNK_MASK, WORLD_H, TERRAIN_Y_SHIFT,
     SNOW, GRASS, DIRT, STONE, SAND, LEAVES, WOOD,
     SNOW_LVL, STONE_LVL, DIRT_LVL, GRASS_LVL,
     TREE_PROBABILITY, TREE_HEIGHT, TREE_H_HEIGHT, TREE_H_WIDTH,
@@ -61,12 +71,13 @@ comptime MASSIF_BASE: Float64 = 25.0    # plateau lift under mountain masses
 comptime RIVER_FREQ: Float64 = 0.0028
 comptime RIVER_WINDOW: Float64 = 0.17   # |noise| < window -> valley floor
 comptime RIVER_DEPTH: Float64 = 0.85
-comptime MAX_TERRAIN_H: Float64 = 372.0  # world is 384 tall; tree headroom
+comptime TERRAIN_Y_SHIFT_F: Float64 = Float64(TERRAIN_Y_SHIFT)
+comptime MAX_TERRAIN_H: Float64 = 560.0  # 576-tall world; tree headroom
 
 # ---- cave system ----
 comptime CAVE_STEP = 4                            # lattice step (blocks)
 comptime CAVE_LXN = CHUNK_SIZE // CAVE_STEP + 1    # 9 points per x/z axis
-comptime CAVE_LYN = (WORLD_H * CHUNK_SIZE) // CAVE_STEP + 2  # 98 levels
+comptime CAVE_LYN = (WORLD_H * CHUNK_SIZE) // CAVE_STEP + 2  # 146 levels
 comptime CAVE_LATTICE_VOL = CAVE_LXN * CAVE_LXN * CAVE_LYN
 comptime CAVE_FREQ_XZ: Float64 = 0.05            # squashed y -> wide caverns
 comptime CAVE_FREQ_Y: Float64 = 0.085
@@ -119,7 +130,10 @@ def column_rng(seed: Int, cx: Int, cz: Int) -> UInt64:
 
 def get_height(state: NoiseState, x: Int, z: Int) -> Float64:
     # surface height of any world column -- pure function of coordinates
-    # (safe to call at render time for the camera-underground test)
+    # (safe to call at render time for the camera-underground test).
+    # Returns ABSOLUTE world Y (the terrain band is lifted by
+    # TERRAIN_Y_SHIFT to make room for the deep underground below sea
+    # level; see the header note).
     var fx = Float64(x)
     var fz = Float64(z)
 
@@ -160,7 +174,9 @@ def get_height(state: NoiseState, x: Int, z: Int) -> Float64:
     var relief = base + hills + MASSIF_BASE * m + ridge * m - carve
     relief = max(relief, OCEAN_FLOOR)
     var h = relief * land + OCEAN_FLOOR * (1.0 - land)
-    return min(h, MAX_TERRAIN_H)
+    # lift the terrain band (world depth) and cap below the world top so
+    # the tallest ridges + trees always fit the 576-tall column
+    return min(h + TERRAIN_Y_SHIFT_F, MAX_TERRAIN_H)
 
 
 def get_height_int(state: NoiseState, x: Int, z: Int) -> Int:
@@ -273,11 +289,11 @@ def generate_column(mut state: NoiseState,
                     heights: Pointer[Int32, MutUntrackedOrigin],
                     lattice: Pointer[Float32, MutUntrackedOrigin],
                     seed: Int,
-                    mut stats: GenStats) -> Int:
+                    mut stats: GenStats) raises -> Int:
     # Generates the whole chunk column (cx, *, cz) held by `col`: 32x32
     # surface columns from y=0 up to each column's surface, spread across
     # the vertical chunks. Voxel bytes are stored only up to the column's
-    # local maximum (see stored_chunks); the rest of the 384-tall column
+    # local maximum (see stored_chunks); the rest of the 576-tall column
     # reads as air. Returns a bitmask (bit cy set) of the vertical chunks
     # that received at least one solid voxel, and leaves col.gen_mask /
     # col.stored_chunks / col.meshed set for grid placement.
@@ -306,8 +322,56 @@ def generate_column(mut state: NoiseState,
                 stats.height_min = h
             if h > stats.height_max:
                 stats.height_max = h
-            if h <= 5:
+            if h <= 5 + TERRAIN_Y_SHIFT:
                 stats.ocean_cols += 1
+
+    # ---------- phase A2: 3x3 min-surface map (HORIZONTAL CRUST SEAL) ----
+    # SEE-THROUGH FIX ("blocks with missing faces at large distances"):
+    # the mesher files cave faces into a stream that is NOT drawn while
+    # the camera is above ground, on the invariant that caves are sealed
+    # by an 8-block crust. That seal used to be VERTICAL ONLY (8 blocks
+    # under the column's own surface), so wherever a carved cave ran
+    # into a steep cliff -- terrain height stepping 9+ blocks between
+    # neighboring columns, e.g. across a ravine -- the cave opened
+    # sideways through the cliff wall, and the whole cave interior
+    # behind the mouth was invisible above ground: see-through holes
+    # in mountainsides (worst on distant silhouettes, where they read as
+    # "missing faces"). The carve ceiling now also respects the LOWEST
+    # of the 9 surrounding block-columns, so a carved cell always has
+    # 8+ blocks of solid crust above it in EVERY column of its 3x3
+    # neighborhood: caves are sealed vertically AND horizontally, the
+    # way the two-stream render design already assumed.
+    # The border ring (x/z = -1 or CHUNK_SIZE) comes from the PURE
+    # get_height() (a function of seed + world coords only), so the
+    # result is deterministic and generation-order independent.
+    var min9 = mem_malloc_i32(CHUNK_AREA)
+    var bord = mem_malloc_i32((CHUNK_SIZE + 2) * (CHUNK_SIZE + 2))
+    var BN = CHUNK_SIZE + 2
+    for bz in range(BN):
+        var bzh = wz0 + bz - 1
+        for bx in range(BN):
+            var bxh = wx0 + bx - 1
+            var lx = bx - 1
+            var lz = bz - 1
+            if lx >= 0 and lx < CHUNK_SIZE and lz >= 0 and lz < CHUNK_SIZE:
+                bord[unsafe_offset=bz * BN + bx] = heights[
+                    unsafe_offset=lz * CHUNK_SIZE + lx
+                ]
+            else:
+                bord[unsafe_offset=bz * BN + bx] = Int32(
+                    get_height_int(state, bxh, bzh)
+                )
+    for z in range(CHUNK_SIZE):
+        for x in range(CHUNK_SIZE):
+            var m = 0x7FFFFFFF
+            for dz in range(-1, 2):
+                var row = (z + 1 + dz) * BN + (x + 1)
+                for dx in range(-1, 2):
+                    var v = Int(bord[unsafe_offset=row + dx])
+                    if v < m:
+                        m = v
+            min9[unsafe_offset=z * CHUNK_SIZE + x] = Int32(m)
+    mem_free(bord)
 
     # column stores everything up to the highest surface + build headroom
     var stored = (max_h + BUILD_HEADROOM + CHUNK_SIZE - 1) >> CHUNK_SHIFT
@@ -372,7 +436,13 @@ def generate_column(mut state: NoiseState,
             var lz = z >> 2
             var tx = Float64(x & 3) * 0.25
             var tz = Float64(z & 3) * 0.25
-            var carve_top = surface - CAVE_TOP_MARGIN
+            # carve ceiling: 8 blocks under the LOWEST of the 9
+            # surrounding columns' surfaces (HORIZONTAL CRUST SEAL --
+            # see phase A2; flat terrain: identical to the old own-
+            # surface crust, cliffs: no sideways cave mouths)
+            var carve_top = Int(min9[
+                unsafe_offset=z * CHUNK_SIZE + x
+            ]) - CAVE_TOP_MARGIN
             var lcol = lx + CAVE_LXN * lz
             var lstride = CAVE_LXN * CAVE_LXN
 
@@ -461,4 +531,5 @@ def generate_column(mut state: NoiseState,
                             nonempty_mask |= 1 << c
 
     col.gen_mask = nonempty_mask
+    mem_free(min9)
     return nonempty_mask

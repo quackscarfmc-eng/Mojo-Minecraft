@@ -29,7 +29,10 @@
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
 
-#define MAX_MESHES   65536
+/* 262144 slots: at render distance 32 the streamed world holds ~7000
+ * chunk columns x ~5-10 meshed chunks each; 65536 could run out (the
+ * create path then silently skipped chunks -> holes in the world) */
+#define MAX_MESHES   262144
 #define MAX_PIPES    16
 #define MAX_TEXTURES 8
 #define GLOBALS_UBO_BYTES  176    /* mat4, mat4, vec4, vec4, vec4 (std140) */
@@ -37,8 +40,10 @@
 
 typedef struct { int used; VkBuffer buf; VkDeviceMemory mem;
                  void *mapped; size_t cap;
-                 /* arena sub-allocation (mem == VK_NULL_HANDLE when set) */
-                 int arena_block; size_t arena_off; size_t acap; } MeshSlot;
+                 /* arena sub-allocation (mem == VK_NULL_HANDLE when set);
+                  * aclass = the size class of the arena region (-1 = none) */
+                 int arena_block; size_t arena_off; size_t acap;
+                 int aclass; } MeshSlot;
 typedef struct { int used; VkPipeline pipe; } PipeSlot;
 typedef struct { int used; VkImage img; VkDeviceMemory mem;
                  VkImageView view; } TexSlot;
@@ -97,6 +102,7 @@ static int g_frame_open = 0;
 static int g_pass_open = 0;
 static int g_cb_open = 0;
 static int g_pipe_bound = 0;   /* a pipeline must be bound before draws */
+static int g_frame_draws = 0;   /* VKE_DEBUG_DRAW: draws per frame */
 static uint32_t cur_swap_image = 0;
 static int g_has_aniso = 0;
 static float g_max_aniso = 1.0f;   /* device limit (VkPhysicalDeviceLimits) */
@@ -601,6 +607,9 @@ static int create_swapchain_objects(void)
     if (caps.currentExtent.width != 0xFFFFFFFFu
         && caps.currentExtent.width != 0) {
         swap_extent = caps.currentExtent;
+        if (getenv("VKE_DEBUG_RESIZE"))
+            fprintf(stderr, "[vke] surface currentExtent %ux%u\n",
+                    swap_extent.width, swap_extent.height);
     } else {
         int dw = 0, dh = 0;
         vke_sdl_drawable_size(&dw, &dh);
@@ -747,12 +756,20 @@ static int create_swapchain_objects(void)
     return 0;
 }
 
-static void recreate_swapchain(void)
+static int recreate_swapchain(void)
 {
     vkQueueWaitIdle(queue_graphics);
     destroy_swapchain_objects();
-    if (create_swapchain_objects() != 0)
-        fatal("swapchain recreation failed");
+    if (create_swapchain_objects() != 0) {
+        /* minimized / zero-size surface: stay frameless; the game skips
+         * frames and retries (a hard fatal here used to CRASH on
+         * minimize). The previous swapchain objects were already
+         * destroyed, so the callers must tolerate swap == NULL. */
+        fprintf(stderr, "[vke] swapchain recreation failed (minimized?) "
+                        "-- will retry\n");
+        return -1;
+    }
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1232,23 +1249,54 @@ static void globals_flush_pending(void)
 
 int vke_begin_frame(void)
 {
+    /* a destroyed swapchain (failed recreation, e.g. while minimized):
+     * retry the recreation instead of touching a NULL handle */
+    if (swap == VK_NULL_HANDLE) {
+        if (recreate_swapchain() != 0)
+            return 0;
+    }
+    /* WINDOW-MODE RESIZE (maximize / fullscreen / restore): most
+     * compositors report OUT_OF_DATE on the next acquire, but some only
+     * flag it at present time (one stale-sized frame). Poll the window's
+     * actual drawable size against the created swapchain extent and
+     * recreate eagerly -- the mode switch then applies on THIS frame. */
+    {
+        int dw = 0, dh = 0;
+        vke_sdl_drawable_size(&dw, &dh);
+        if (getenv("VKE_DEBUG_RESIZE") && dw > 0)
+            fprintf(stderr, "[vke] drawable %dx%d vs swapchain %ux%u\n",
+                    dw, dh, swap_extent.width, swap_extent.height);
+        if (dw > 0 && dh > 0
+            && ((uint32_t)dw != swap_extent.width
+                || (uint32_t)dh != swap_extent.height)) {
+            (void)recreate_swapchain();
+            if (swap == VK_NULL_HANDLE)
+                return 0;
+        }
+    }
     if (vkWaitForFences(dev, 1, &frame_fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
         return 0;
-    vkResetFences(dev, 1, &frame_fence);
     g_gpu_busy = 0;              /* previous frame has fully retired */
     globals_flush_pending();     /* publish the new view: GPU idle here */
 
-    /* the fence is signaled by vkQueueSubmit below; passing it here as
-     * well would leave two pending signals on one fence (undefined
-     * behavior) -- the acquire only signals the semaphore. */
     VkResult r = vkAcquireNextImageKHR(dev, swap, UINT64_MAX, sem_acq,
                                        VK_NULL_HANDLE, &cur_swap_image);
     if (r == VK_ERROR_OUT_OF_DATE_KHR) {
-        recreate_swapchain();
+        /* FREEZE FIX: do NOT reset the fence before we know this frame
+         * will be recorded and submitted. The old code reset it first,
+         * then returned 0 here without any submit -- the fence stayed
+         * unsignaled forever and every later vkWaitForFences (this
+         * function, mesh free/replace) blocked for eternity: the game
+         * froze after any swapchain out-of-date event (window resize,
+         * minimize, alt-tab, driver hiccup). */
+        (void)recreate_swapchain();
         return 0;
     }
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR)
         fatal("vkAcquireNextImageKHR");
+    /* this frame WILL be submitted by vke_end_frame (main.mojo always
+     * calls it after a successful begin) -- arm the fence now */
+    vkResetFences(dev, 1, &frame_fence);
     if (vkResetCommandBuffer(cmd, 0) != VK_SUCCESS)
         fatal("vkResetCommandBuffer");
     VkCommandBufferBeginInfo bi = {0};
@@ -1258,6 +1306,7 @@ int vke_begin_frame(void)
     g_frame_open = 1;
     g_cb_open = 1;
     g_pipe_bound = 0;   /* fresh command buffer: nothing bound yet */
+    g_frame_draws = 0;
     return 1;
 }
 
@@ -1355,12 +1404,15 @@ void vke_end_frame(void)
     pi.pImageIndices = &cur_swap_image;
     VkResult r = vkQueuePresentKHR(queue_present, &pi);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR)
-        recreate_swapchain();
+        (void)recreate_swapchain();   /* retry next frame (no fatal) */
     else if (r != VK_SUCCESS)
         fatal("vkQueuePresentKHR");
 
     g_frame_open = 0;
     g_total_frames++;
+    if (getenv("VKE_DEBUG_DRAW"))
+        fprintf(stderr, "[vke] frame %llu: %d draws\n",
+                (unsigned long long)g_total_frames, g_frame_draws);
 
     /* window title with fps (replaces pg.display.set_caption) */
     g_frames++;
@@ -1542,7 +1594,13 @@ int64_t vke_pipeline_create(const char *name, int vfmt, uint32_t flags)
 
     VkPipelineInputAssemblyStateCreateInfo ia = {0};
     ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
-    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    /* VKE_PIPE_LINES -> LINE_LIST (the block selection outline is a thin
+     * 1-px wireframe cube, Minecraft-style: geometry lines instead of
+     * textured triangle borders, so the outline keeps a constant screen
+     * width and no edge can be lost to texture undersampling) */
+    ia.topology = (flags & VKE_PIPE_LINES)
+                       ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST
+                       : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 
     VkPipelineViewportStateCreateInfo vs = {0};
     vs.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
@@ -1671,16 +1729,56 @@ typedef struct {
     size_t bump;          /* next never-allocated offset */
 } ArenaBlock;
 
-typedef struct ArenaNode {   /* free-region list (first-fit, coalesced) */
+typedef struct ArenaNode {   /* per-class LIFO free-list node */
     struct ArenaNode *next;
     int block;
-    size_t off, size;
+    size_t off;
 } ArenaNode;
+
+/* SIZE-CLASS ARENA (FREEZE FIX). The previous allocator kept ONE global
+ * first-fit free list: every allocation scanned it front-to-back, and
+ * streaming churn (walking) grew the fragmented list without bound, so
+ * per-frame mesh updates got slower the longer the session ran. Here
+ * every region belongs to a size class, and regions of one class are
+ * interchangeable: alloc = O(1) LIFO pop (or bump from a 64 MiB block),
+ * free = O(1) push. No scans, no coalescing needed, and the per-class
+ * waste is bounded by the class step (< 50%). Requests larger than the
+ * top class, or with an exotic buffer alignment, take the dedicated
+ * allocation path instead (the cloud layer is the only such mesh). */
+static const size_t g_class_size[] = {
+    256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096,
+    6144, 8192, 12288, 16384, 24576, 32768, 49152, 65536,
+    98304, 131072, 196608, 262144, 393216, 524288, 786432,
+    1048576, 1572864, 2097152, 3145728, 4194304,
+};
+#define ARENA_NCLASS ((int)(sizeof(g_class_size) / sizeof(g_class_size[0])))
 
 static ArenaBlock g_arena[ARENA_MAX_BLOCKS];
 static int g_arena_count = 0;
 static uint32_t g_arena_type = 0xFFFFFFFFu;  /* memory type of block 0 */
-static ArenaNode *g_arena_free = NULL;
+static ArenaNode *g_class_free[ARENA_NCLASS];
+
+/* ---- VKE_ARENA_STATS=1 diagnostics (freeze hunt) ---------------- */
+static long g_arena_allocs = 0, g_arena_frees = 0;
+static long g_arena_nodes_peak = 0;
+static void arena_stats_note(void)
+{
+    static double t0 = 0.0;
+    if (!getenv("VKE_ARENA_STATS")) return;
+    if (t0 == 0.0) { t0 = vke_sdl_perf_secs(); return; }
+    double now = vke_sdl_perf_secs();
+    if (now - t0 < 2.0) return;
+    t0 = now;
+    long nodes = 0;
+    for (int c = 0; c < ARENA_NCLASS; c++)
+        for (ArenaNode *n = g_class_free[c]; n; n = n->next) nodes++;
+    if (nodes > g_arena_nodes_peak) g_arena_nodes_peak = nodes;
+    fprintf(stderr,
+            "[arena] free_nodes=%ld peak=%ld allocs=%ld frees=%ld "
+            "blocks=%d\n",
+            nodes, g_arena_nodes_peak, g_arena_allocs, g_arena_frees,
+            g_arena_count);
+}
 
 static ArenaBlock *arena_new_block(size_t bytes, uint32_t type_bits)
 {
@@ -1708,82 +1806,71 @@ static ArenaBlock *arena_new_block(size_t bytes, uint32_t type_bits)
     return b;
 }
 
-/* first-fit from the free list, else bump from a block, else new block.
- * sizes/offsets are 256-byte aligned so rebuilds of similar mesh sizes
- * recycle each other's regions. */
+static int arena_class_for(size_t bytes)
+{
+    /* smallest class whose fixed size covers the request; -1 = too big */
+    for (int i = 0; i < ARENA_NCLASS; i++)
+        if (g_class_size[i] >= bytes) return i;
+    return -1;
+}
+
+/* O(1): pop a free region of the request's class, else bump a fresh
+ * class-sized region from an existing block (or a new 64 MiB block). */
 static int arena_alloc(size_t bytes, size_t align, int *out_block,
                        size_t *out_off)
 {
-    if (align < 256) align = 256;
-    bytes = (bytes + 255) & ~(size_t)255;
+    g_arena_allocs++;
+    if (align > 256) return -1;      /* exotic alignment: dedicated path */
+    int c = arena_class_for(bytes);
+    if (c < 0) return -1;            /* larger than the top class */
+    size_t sz = g_class_size[c];
 
-    ArenaNode **pp = &g_arena_free;
-    for (ArenaNode *n = g_arena_free; n; n = n->next) {
-        size_t a = (n->off + align - 1) & ~(align - 1);
-        size_t pad = a - n->off;
-        if (n->size >= pad + bytes) {
-            int blk = n->block;
-            size_t tail = n->size - pad - bytes;
-            if (tail >= 256) {
-                /* keep the tail as a free node, drop the consumed head */
-                n->off = a + bytes;
-                n->size = tail;
-            } else {
-                /* consume the whole node (tail too small to track) */
-                *pp = n->next;
-                free(n);
-            }
-            *out_block = blk;
-            *out_off = a;
-            return 0;
-        }
-        pp = &n->next;
+    ArenaNode *n = g_class_free[c];
+    if (n) {
+        g_class_free[c] = n->next;
+        *out_block = n->block;
+        *out_off = n->off;
+        free(n);
+        return 0;
     }
     for (int i = 0; i < g_arena_count; i++) {
         ArenaBlock *b = &g_arena[i];
-        size_t a = (b->bump + align - 1) & ~(align - 1);
-        if (a + bytes <= b->size) {
-            b->bump = a + bytes;
+        if (b->bump + sz <= b->size) {
             *out_block = i;
-            *out_off = a;
+            *out_off = b->bump;      /* class sizes keep the bump 256-aligned */
+            b->bump += sz;
             return 0;
         }
     }
-    size_t want = ARENA_BLOCK_BYTES;
-    if (want < bytes + align + 4096)
-        want = (bytes + align + 0xFFFFF) & ~(size_t)0xFFFFF;
-    if (!arena_new_block(want, 0xFFu)) return -1;
+    if (!arena_new_block(ARENA_BLOCK_BYTES, 0xFFu)) return -1;
     ArenaBlock *b = &g_arena[g_arena_count - 1];
-    size_t a = (b->bump + align - 1) & ~(align - 1);
-    b->bump = a + bytes;
     *out_block = g_arena_count - 1;
-    *out_off = a;
+    *out_off = 0;
+    b->bump += sz;
     return 0;
 }
 
-static void arena_free_region(int block, size_t off, size_t size)
+static void arena_free_region(int block, size_t off, int cls)
 {
-    if (block < 0) return;
-    size = (size + 255) & ~(size_t)255;
-    /* coalesce with adjacent free regions of the same block */
-    for (ArenaNode *n = g_arena_free; n; n = n->next) {
-        if (n->block != block) continue;
-        if (n->off + n->size == off) { n->size += size; return; }
-        if (off + size == n->off) { n->off = off; n->size += size; return; }
-    }
+    if (block < 0 || cls < 0 || cls >= ARENA_NCLASS) return;
+    g_arena_frees++;
     ArenaNode *n = (ArenaNode *)malloc(sizeof(ArenaNode));
-    if (!n) return;   /* leak the region rather than crash */
-    n->block = block; n->off = off; n->size = size;
-    n->next = g_arena_free;
-    g_arena_free = n;
+    if (!n) return;                  /* leak the region rather than crash */
+    n->block = block;
+    n->off = off;
+    n->next = g_class_free[cls];
+    g_class_free[cls] = n;
+    arena_stats_note();
 }
 
 static void arena_destroy(void)
 {
-    while (g_arena_free) {
-        ArenaNode *n = g_arena_free;
-        g_arena_free = n->next;
-        free(n);
+    for (int c = 0; c < ARENA_NCLASS; c++) {
+        while (g_class_free[c]) {
+            ArenaNode *n = g_class_free[c];
+            g_class_free[c] = n->next;
+            free(n);
+        }
     }
     for (int i = 0; i < g_arena_count; i++) {
         if (g_arena[i].mem != VK_NULL_HANDLE) {
@@ -1816,11 +1903,13 @@ static int mesh_alloc_buffer(MeshSlot *m, size_t bytes)
     size_t align = (size_t)req.alignment;
     size_t rbytes = (size_t)req.size;
     if (rbytes < bytes) rbytes = bytes;
+    m->aclass = -1;
 
-    /* primary path: sub-allocate from the arena (few vkAllocateMemory
-     * calls total, regardless of mesh count) */
+    /* primary path: sub-allocate a size-class region from the arena
+     * (few vkAllocateMemory calls total, regardless of mesh count) */
+    int cls = arena_class_for(rbytes);
     if (g_arena_count == 0 ||
-        ((g_arena_type != 0xFFFFFFFFu) &&
+        (cls >= 0 && (g_arena_type != 0xFFFFFFFFu) &&
          ((req.memoryTypeBits >> g_arena_type) & 1u))) {
         int blk; size_t off;
         if (arena_alloc(rbytes, align, &blk, &off) == 0) {
@@ -1828,13 +1917,14 @@ static int mesh_alloc_buffer(MeshSlot *m, size_t bytes)
                                    (VkDeviceSize)off) == VK_SUCCESS) {
                 m->arena_block = blk;
                 m->arena_off = off;
-                m->acap = (rbytes + 255) & ~(size_t)255;
+                m->aclass = cls;
+                m->acap = g_class_size[cls];   /* full class capacity */
                 m->mapped = g_arena[blk].mapped + off;
                 m->mem = VK_NULL_HANDLE;
                 m->cap = bytes;
                 return 0;
             }
-            arena_free_region(blk, off, rbytes);
+            arena_free_region(blk, off, cls);
         }
     }
 
@@ -1851,6 +1941,7 @@ static int mesh_alloc_buffer(MeshSlot *m, size_t bytes)
     if (vkMapMemory(dev, m->mem, 0, req.size, 0, &m->mapped) != VK_SUCCESS)
         return -1;
     m->arena_block = -1;
+    m->aclass = -1;
     m->acap = (size_t)req.size;
     m->cap = bytes;
     return 0;
@@ -1859,10 +1950,11 @@ static int mesh_alloc_buffer(MeshSlot *m, size_t bytes)
 static void mesh_release_memory(MeshSlot *m)
 {
     if (m->arena_block >= 0) {
-        arena_free_region(m->arena_block, m->arena_off, m->acap);
+        arena_free_region(m->arena_block, m->arena_off, m->aclass);
         m->arena_block = -1;
         m->arena_off = 0;
         m->acap = 0;
+        m->aclass = -1;
     } else if (m->mem != VK_NULL_HANDLE) {
         vkUnmapMemory(dev, m->mem);
         vkFreeMemory(dev, m->mem, NULL);
@@ -1884,6 +1976,7 @@ int64_t vke_mesh_create(const void *data, size_t bytes, uint32_t vertex_count)
             m->arena_block = -1;
             m->arena_off = 0;
             m->acap = 0;
+            m->aclass = -1;
             if (mesh_alloc_buffer(m, bytes) != 0) {
                 m->used = 0;
                 return 0;
@@ -1894,8 +1987,30 @@ int64_t vke_mesh_create(const void *data, size_t bytes, uint32_t vertex_count)
             return i + 1;
         }
     }
-    fprintf(stderr, "[vke] mesh table full\n");
+    static int warned_full = 0;
+    if (!warned_full) {
+        warned_full = 1;
+        fprintf(stderr, "[vke] mesh table full (%d slots); new meshes "
+                        "are dropped until slots free up\n", MAX_MESHES);
+    }
     return 0;
+}
+
+/* FENCE DISCIPLINE (FREEZE FIX). The frame fence is only ever waited on
+ * while a submitted frame is provably in flight (g_gpu_busy == 1). It
+ * must NEVER be waited on while it is merely RESET -- i.e. between
+ * vkResetFences and the matching vkQueueSubmit: no other thread will
+ * signal it, so the wait would block forever. That exact bug froze the
+ * game whenever (a) vke_begin_frame returned early after resetting the
+ * fence (swapchain out-of-date), or (b) a mesh GROW path ran while a
+ * frame was being recorded (the HUD dig-progress bar appearing while
+ * LMB is held -- i.e. trying to break a block!). */
+static void wait_frame_if_in_flight(void)
+{
+    if (g_gpu_busy) {
+        vkWaitForFences(dev, 1, &frame_fence, VK_TRUE, UINT64_MAX);
+        g_gpu_busy = 0;
+    }
 }
 
 void vke_mesh_replace(int64_t handle, const void *data, size_t bytes,
@@ -1908,35 +2023,33 @@ void vke_mesh_replace(int64_t handle, const void *data, size_t bytes,
     if (bytes == 0) return;
     /* live vertex memory: if the previous frame is still executing it
      * would read a half-updated mesh (torn chunk for one frame). Wait
-     * for it first -- a no-op once the GPU is idle, and skipped before
-     * the first submit, when the fence has never been signaled. */
-    if (g_gpu_busy) {
-        vkWaitForFences(dev, 1, &frame_fence, VK_TRUE, UINT64_MAX);
-        g_gpu_busy = 0;
-    }
+     * for it first -- a no-op once the GPU is idle, and skipped when
+     * nothing is in flight (see wait_frame_if_in_flight). */
+    wait_frame_if_in_flight();
     if (bytes <= m->acap) {
         /* fits the current region (also covers same-size rebuilds:
          * voxel edits change the mesh by a few faces at most) */
         memcpy(m->mapped, data, bytes);
         return;
     }
-    /* grow: the previous frame may still be executing; finish it before
-     * swapping the buffer/region underneath it */
-    vkWaitForFences(dev, 1, &frame_fence, VK_TRUE, UINT64_MAX);
+    /* grow: swap in a fresh buffer/region (nothing is executing: the
+     * in-flight frame was waited for above) */
     VkBuffer old_buf = m->buf;
     int old_blk = m->arena_block;
-    size_t old_off = m->arena_off, old_acap = m->acap;
+    size_t old_off = m->arena_off;
+    int old_cls = m->aclass;
     VkDeviceMemory old_mem = m->mem;
     int old_was_arena = (m->arena_block >= 0);
     m->buf = VK_NULL_HANDLE;
     m->mem = VK_NULL_HANDLE;
     m->arena_block = -1;
+    m->aclass = -1;
     if (mesh_alloc_buffer(m, bytes) != 0)
         fatal("mesh realloc");
     if (old_buf != VK_NULL_HANDLE)
         vkDestroyBuffer(dev, old_buf, NULL);
     if (old_was_arena)
-        arena_free_region(old_blk, old_off, old_acap);
+        arena_free_region(old_blk, old_off, old_cls);
     else if (old_mem != VK_NULL_HANDLE) {
         vkUnmapMemory(dev, old_mem);
         vkFreeMemory(dev, old_mem, NULL);
@@ -1969,6 +2082,7 @@ void vke_mesh_draw(int64_t handle, uint32_t vertex_count)
     VkDeviceSize offset = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &m->buf, &offset);
     vkCmdDraw(cmd, vertex_count, 1, 0, 0);
+    g_frame_draws++;
     if (getenv("VKE_DEBUG_DRAW"))
         fprintf(stderr, "[vke] draw %lld x%u\n", (long long)handle,
                 vertex_count);
@@ -1979,7 +2093,9 @@ void vke_mesh_free(int64_t handle)
     if (handle <= 0 || handle > MAX_MESHES) return;
     MeshSlot *m = &g_meshes[handle - 1];
     if (!m->used) return;
-    vkWaitForFences(dev, 1, &frame_fence, VK_TRUE, UINT64_MAX);
+    /* only wait when a frame is actually in flight: waiting on a merely
+     * reset fence (a skipped frame) used to deadlock here (FREEZE FIX) */
+    wait_frame_if_in_flight();
     if (m->buf != VK_NULL_HANDLE)
         vkDestroyBuffer(dev, m->buf, NULL);
     mesh_release_memory(m);
@@ -1988,6 +2104,7 @@ void vke_mesh_free(int64_t handle)
     m->mem = VK_NULL_HANDLE;
     m->mapped = NULL;
     m->cap = 0;
+    m->aclass = -1;
     int idx = (int)(handle - 1);
     if (idx < g_mesh_next) g_mesh_next = idx;
 }
@@ -1995,11 +2112,15 @@ void vke_mesh_free(int64_t handle)
 void vke_mesh_replace_unsync(int64_t handle, const void *data, size_t bytes,
                              uint32_t vertex_count)
 {
-    /* like vke_mesh_replace, but without the fence wait: used by the
-     * settings-menu mesh, which is rebuilt during command recording
-     * while the previous frame may still be executing. A concurrent
-     * write can only tear ONE presented menu frame (benign flicker),
-     * while waiting for the fence every rebuild would stutter dragging. */
+    /* like vke_mesh_replace, but without the unconditional fence wait:
+     * used by the settings-menu and HUD meshes, which are rebuilt during
+     * command recording while the previous frame may still be executing
+     * (a concurrent write can only tear ONE presented frame -- benign
+     * flicker). The GROW path used to vkWaitForFences unconditionally,
+     * which DEADLOCKED whenever it ran while the fence was reset but not
+     * yet submitted -- exactly the situation during command recording
+     * (the HUD dig-progress bar appearing when LMB is held). Now it only
+     * waits when a frame is genuinely in flight (FREEZE FIX). */
     (void)vertex_count;
     if (handle <= 0 || handle > MAX_MESHES) return;
     MeshSlot *m = &g_meshes[handle - 1];
@@ -2009,22 +2130,25 @@ void vke_mesh_replace_unsync(int64_t handle, const void *data, size_t bytes,
         memcpy(m->mapped, data, bytes);
         return;
     }
-    /* grow: this path must stay synchronous (fresh buffer underneath) */
-    vkWaitForFences(dev, 1, &frame_fence, VK_TRUE, UINT64_MAX);
+    /* grow: swap in a fresh buffer/region (waits only if a frame is
+     * in flight; during recording nothing is) */
+    wait_frame_if_in_flight();
     VkBuffer old_buf = m->buf;
     int old_blk = m->arena_block;
-    size_t old_off = m->arena_off, old_acap = m->acap;
+    size_t old_off = m->arena_off;
+    int old_cls = m->aclass;
     VkDeviceMemory old_mem = m->mem;
     int old_was_arena = (m->arena_block >= 0);
     m->buf = VK_NULL_HANDLE;
     m->mem = VK_NULL_HANDLE;
     m->arena_block = -1;
+    m->aclass = -1;
     if (mesh_alloc_buffer(m, bytes) != 0)
         fatal("mesh realloc");
     if (old_buf != VK_NULL_HANDLE)
         vkDestroyBuffer(dev, old_buf, NULL);
     if (old_was_arena)
-        arena_free_region(old_blk, old_off, old_acap);
+        arena_free_region(old_blk, old_off, old_cls);
     else if (old_mem != VK_NULL_HANDLE) {
         vkUnmapMemory(dev, old_mem);
         vkFreeMemory(dev, old_mem, NULL);
