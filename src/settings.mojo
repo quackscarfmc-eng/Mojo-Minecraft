@@ -96,11 +96,43 @@ comptime PITCH_MAX: Float64 = 1.5533430342749532  # glm.radians(89)
 # The streaming generator loads columns out to render_dist + LOAD_MARGIN
 # so chunk meshes always have their full 8-neighborhood of voxel data,
 # and frees columns beyond that plus one extra hysteresis ring.
+# 64 chunks = 2048 blocks (a 4k-block-wide window; Minecraft itself caps
+# at 32 -- this needs the streaming-perf rework, see world.mojo).
 comptime RENDER_DIST_CHUNKS_DEFAULT = 12
 comptime RENDER_DIST_CHUNKS_MIN = 2
-comptime RENDER_DIST_CHUNKS_MAX = 32
+comptime RENDER_DIST_CHUNKS_MAX = 64
 comptime LOAD_MARGIN_CHUNKS = 2
 comptime UNLOAD_MARGIN_CHUNKS = 1              # extra hysteresis ring
+
+# ---- CAVE-MESH GATING (streaming perf) ----
+# Cave faces are only meshed for columns within this Chebyshev radius
+# (chunks) of the camera. Cave chunks are drawn ONLY while the camera is
+# underground, and then only within RENDER_DIST_CAVE = 256 blocks = 8
+# rings, so cave meshes beyond ~12 rings can never be seen: meshing them
+# anyway spent ~80% of all vertex memory (and far-column meshing time) on
+# invisible geometry -- at 64-chunk render distance that was ~6.4 GB of
+# GPU vertex buffers. The radius keeps 4 rings of slack over the 8-ring
+# draw distance so a fast-moving player never sees unmeshed cave walls
+# while underground (the remesh frontier fills long before the camera
+# gets there at any movement speed).
+comptime CAVE_MESH_CHUNKS = 12
+
+# ---- adaptive streaming budgets (frame-time aware) ----
+# The gen/mesh per-frame budgets used to be fixed 4+4 ms; at a 100 FPS
+# target (10 ms frame) they alone could eat 80% of the frame while
+# streaming. They now scale with the MEASURED frame time: a fast frame
+# allows more background streaming, a slow frame backs off. STREAM_SHARE
+# is the fraction of the last frame's duration granted to streaming
+# (split 40/60 gen/mesh -- meshing is the heavier phase per column),
+# clamped to [STREAM_SHARE_MIN_MS, STREAM_SHARE_MAX_MS] total.
+comptime STREAM_SHARE: Float64 = 0.30
+comptime STREAM_SHARE_MIN_MS: Float64 = 1.2
+comptime STREAM_SHARE_MAX_MS: Float64 = 4.5
+# fallback budgets: used by the headless harness (VKE_STREAM_TEST walks
+# the world at a fixed 6-blocks-per-frame pace with no frame timer) and
+# the very first frame; the game replaces them with the adaptive share
+comptime GEN_BUDGET_MS: Float64 = 4.0
+comptime MESH_BUDGET_MS: Float64 = 4.0
 
 # ---- "half rendering": fade margin past the render-distance cutoff -----
 # The draw edge used to sit exactly at the mesh edge, so terrain blinked
@@ -114,15 +146,13 @@ comptime UNLOAD_MARGIN_CHUNKS = 1              # extra hysteresis ring
 comptime MESH_MARGIN_CHUNKS = 3
 comptime FADE_BLOCKS: Float64 = Float64(MESH_MARGIN_CHUNKS * CHUNK_SIZE)  # 96
 comptime DRAW_SLACK_BLOCKS: Float64 = 48.0     # cull radius beyond the band
+
 # synchronous startup preload cap: the spawn area is meshed up to this
 # many rings (render distance + 1 for the fade anchor, CAPPED so a high
 # render distance does not freeze startup for tens of seconds building
 # thousands of meshes; the background streaming budgets fill the rest
 # while the fog opens smoothly behind the growing frontier)
 comptime PRELOAD_MESH_RINGS = 12
-# per-frame time budgets (milliseconds) for background streaming
-comptime GEN_BUDGET_MS: Float64 = 4.0
-comptime MESH_BUDGET_MS: Float64 = 4.0
 comptime UNLOAD_PER_FRAME = 6                  # max columns freed per frame
 
 # render distance for cave-only chunks (blocks). Caves are sealed under an
@@ -136,15 +166,77 @@ comptime RENDER_DIST_CAVE: Float64 = 256.0
 comptime PLAYER_SPEED = 0.005
 comptime MOUSE_SENSITIVITY = 0.002
 
-# player collision physics (added in this port -- see README):
-# the original Python game moved the camera through the world freely
+# player collision box (Java Edition: 0.6 wide, 1.8 tall standing /
+# 1.5 sneaking; eyes 1.62 / 1.27 above the feet)
 comptime PLAYER_HW: Float64 = 0.3        # AABB half width (0.6 wide box)
-comptime PLAYER_HEIGHT: Float64 = 1.8   # AABB height
-comptime EYE_HEIGHT: Float64 = 1.62     # camera above the feet
-comptime WALK_SPEED: Float64 = 5.0      # blocks / second
-comptime GRAVITY: Float64 = 32.0        # blocks / second^2
-comptime JUMP_SPEED: Float64 = 9.0      # ~1.27 block jump apex
-comptime MAX_FALL_SPEED: Float64 = 50.0 # terminal velocity cap
+comptime PLAYER_HEIGHT: Float64 = 1.8   # standing AABB height
+comptime EYE_HEIGHT: Float64 = 1.62     # camera above the feet (standing)
+comptime SNEAK_HEIGHT: Float64 = 1.5    # sneaking AABB height
+comptime EYE_HEIGHT_SNEAK: Float64 = 1.27 # camera above the feet (sneaking)
+
+# ---- Minecraft 1:1 player physics (Java Edition, fixed 20 TPS) ----
+# v6's momentum model was tuned by feel and read as "over the top".
+# This is a 1:1 port of the real game: physics run in fixed 50 ms ticks
+# (20 ticks per second) exactly like Minecraft, in per-tick units, with
+# the vanilla constants. The renderer interpolates the camera between
+# tick positions, so movement is smooth at any frame rate while the
+# physics themselves are frame-rate independent.
+#
+# Verified by simulation against the published Java Edition values
+# (tools/mc_phys_sim.py, Minecraft Wiki "Transportation" page):
+#   walk 4.317 blocks/s   sprint 5.612   sneak 1.295
+#   jump apex 1.2522 blocks, 12-tick jump airtime
+comptime MC_TICK_DT: Float64 = 0.05         # 20 TPS
+comptime MC_WALK_SPEED: Float64 = 0.1        # movement-speed attribute
+comptime MC_SPRINT_MULT: Float64 = 1.3       # sprint modifier (+30%)
+comptime MC_SNEAK_INPUT: Float64 = 0.3       # sneaking input multiplier
+comptime MC_AIR_ACCEL: Float64 = 0.02         # jumpMovementFactor (air)
+comptime MC_AIR_ACCEL_SPRINT: Float64 = 0.026 # ...while sprinting
+comptime MC_GRAVITY: Float64 = 0.08           # blocks / tick^2
+comptime MC_V_DRAG: Float64 = 0.98            # vertical drag per tick
+comptime MC_GROUND_SLIP: Float64 = 0.6        # default block slipperiness
+comptime MC_FRICTION: Float64 = 0.91           # movement friction base
+# Entity.move scales horizontal motion by 0.98 per tick: with the
+# constants above this reproduces the exact published speeds
+# (0.98 * 0.1 / (1 - 0.6*0.91) * 20 = 4.317 blocks/s walking)
+comptime MC_MOVE_SCALE: Float64 = 0.98
+comptime MC_JUMP_VEL: Float64 = 0.42          # initial jump velocity
+comptime MC_SPRINT_JUMP_BOOST: Float64 = 0.2   # sprint-jump forward boost
+comptime MC_JUMP_COOLDOWN_TICKS = 10           # jumpTicks/noJumpTicks:
+                                               # counts down EVERY tick,
+                                               # so it expires mid-air
+                                               # (airtime is 12 ticks)
+                                               # and a HELD jump key
+                                               # re-jumps the instant
+                                               # you land
+comptime MC_SPRINT_TAP_TICKS = 7               # W double-tap sprint window
+comptime MC_SPRINT_FOV_MULT: Float64 = 1.10     # sprinting FOV boost (the
+                                               # wiki: sprint widens FOV
+                                               # by 10%), eased 0.5/tick
+# swimming (Java Edition water physics, per tick)
+comptime MC_WATER_ACCEL: Float64 = 0.02
+comptime MC_WATER_DRAG: Float64 = 0.8
+comptime MC_WATER_GRAVITY: Float64 = 0.02
+comptime MC_SWIM_UP: Float64 = 0.04             # jump-key thrust in water
+comptime MC_WATER_JUMP_OUT: Float64 = 0.3       # auto-hop onto the shore
+comptime MC_EDGE_STEP: Float64 = 0.05           # sneak edge-protection
+                                                 # back-off step
+
+# ---- block selection outline (thin, drawn ON the block faces) ----
+# The outline is a 3D frame of 12 thin triangle bars straddling the
+# block edges (half inside the block, half outside) instead of a 1-px
+# wireframe floating a few pixels above the surface: each bar covers
+# the outer strip of the block's own texture, so the outline reads as
+# a border drawn on the face, and edges buried against solid
+# neighbors stay depth-occluded (the Minecraft rule).
+#
+# v8: the bars were slimmed from 0.05 to 0.02 blocks (40% of the v7
+# cross-section) -- the v7 frame read as chunky and over-bold (12 px
+# thick on screen at 4 blocks); 0.02 keeps a clearly visible ~4-5 px
+# close-range border while the frame -- and especially the corner
+# pads where three bars meet -- no longer reads as blocky.
+comptime SELECTION_BAR_T: Float64 = 0.02        # bar cross-section (blocks)
+comptime SELECTION_BAR_MITER: Float64 = 0.002   # corner anti-z-fight offset
 
 # ---- Minecraft-style block interaction ----
 # LEFT mouse: HOLD to dig. Each block type has its own break time (like
@@ -210,7 +302,12 @@ comptime TREE_H_HEIGHT = TREE_HEIGHT // 2
 # water
 # (WATER_LINE follows the terrain band: sea level ~70, with the deep
 #  underground below it reaching down to the bedrock floor at y = 0)
-comptime WATER_LINE: Float64 = 5.6 + Float64(TERRAIN_Y_SHIFT)
+# WATER-LEVEL UPDATE: the water surface sits at 90% of the TOP water
+# block's height (block 69 spans y 69.0..70.0 -> surface at 69.90),
+# down from 95% (69.95) and the original 60% (69.6): ocean water still
+# visibly fills almost the whole top block, while a slightly wider rim
+# of the shoreline peeks above the surface.
+comptime WATER_LINE: Float64 = 5.90 + Float64(TERRAIN_Y_SHIFT)
 comptime WATER_AREA = 7680  # water quad span in blocks (follows the camera)
 
 # cloud
@@ -231,6 +328,10 @@ comptime SDL_SCANCODE_W = 26
 comptime SDL_SCANCODE_SPACE = 44
 comptime SDL_SCANCODE_ESCAPE = 41
 comptime SDL_SCANCODE_F11 = 68               # fullscreen toggle hotkey
+comptime SDL_SCANCODE_LCTRL = 224           # sprint (or double-tap W)
+comptime SDL_SCANCODE_RCTRL = 228
+comptime SDL_SCANCODE_LSHIFT = 225           # sneak / crouch
+comptime SDL_SCANCODE_RSHIFT = 229
 
 # number-row scancodes (block hotbar selection, keys 1..7)
 comptime SDL_SCANCODE_1 = 30

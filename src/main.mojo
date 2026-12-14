@@ -308,8 +308,9 @@ def main() raises:
             pt_ev = Int(vke_time_ns() - t_phase)
             t_phase = vke_time_ns()
         # streaming continues behind the menu (camera is paused, so this
-        # usually drains to no-op within a few frames)
-        scene.update(player.cam, state)
+        # usually drains to no-op within a few frames); the frame time
+        # feeds the adaptive streaming budgets
+        scene.update(player.cam, state, delta_time)
         if phase_trace:
             pt_w = Int(vke_time_ns() - t_phase)
             t_phase = vke_time_ns()
@@ -343,13 +344,24 @@ def main() raises:
             t_phase = vke_time_ns()
 
         if trace > 0 and (frame_idx % 30 == 0 or trace >= 2):
+            # velocities are per-TICK (Minecraft 20 TPS units); the trace
+            # prints them scaled to blocks/s for readability
             print(
                 "trace frame ", frame_idx,
                 " pos=(", player.pos[0], ", ", player.pos[1], ", ", player.pos[2], ")",
                 " eye_y=", player.cam.position[1],
-                " vel_y=", player.vel_y,
+                " vel=(", player.vel_x * 20.0, ", ", player.vel_y * 20.0,
+                ", ", player.vel_z * 20.0, ") b/s",
                 " on_ground=", player.on_ground,
+                " sprint=", player.sprinting,
+                " sneak=", player.sneaking,
+                " fov=", player.fov_mult,
                 " fly=", player.fly_mode,
+                " target=", scene.world.voxel_handler.voxel_id,
+                " at=", scene.world.voxel_handler.voxel_world_pos[0],
+                ",", scene.world.voxel_handler.voxel_world_pos[1],
+                ",", scene.world.voxel_handler.voxel_world_pos[2],
+                " pitch=", player.cam.pitch,
                 " dt=", delta_time,
                 " ui=", scene.ui.open,
                 " cols=", scene.world.grid.col_count,
@@ -371,11 +383,11 @@ def main() raises:
         if phase_trace:
             var pt_r = Int(vke_time_ns() - t_phase)
             print(
-                "phases ev=", Float64(pt_ev) / 1000.0,
-                " world=", Float64(pt_w) / 1000.0,
-                " inter=", Float64(pt_i) / 1000.0,
-                " pipes=", Float64(pt_p) / 1000.0,
-                " render=", Float64(pt_r) / 1000.0,
+                "phases ev=", Float64(pt_ev) / 1_000_000.0,
+                " world=", Float64(pt_w) / 1_000_000.0,
+                " inter=", Float64(pt_i) / 1_000_000.0,
+                " pipes=", Float64(pt_p) / 1_000_000.0,
+                " render=", Float64(pt_r) / 1_000_000.0,
                 " ms",
             )
 

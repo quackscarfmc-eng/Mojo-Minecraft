@@ -66,13 +66,17 @@ struct Pipelines(ImplicitlyCopyable):
         # misc.y), dissolving into the sky; alpha == 1 for the rest is a
         # plain opaque draw
         self.voxel_marker = vke_pipeline_create(
-            "voxel_marker", VKE_VFMT_F32_2_F32_3, VKE_PIPE_LINES
+            "voxel_marker", VKE_VFMT_F32_2_F32_3, 0
         )
-        # SELECTION-BOX REWORK: the outline is a 1-px black LINE_LIST
-        # wireframe cube (thin, always visible on every exposed edge;
+        # SELECTION-BOX REWORK (v7): the outline is a BOLD frame of 12
+        # thin triangle bars straddling the block edges, drawn ON the
+        # block texture (no floating gap) -- plain triangle topology,
         # depth-tested so edges buried against solid neighbors stay
-        # occluded, like Minecraft). The old bold-red textured cube
-        # dropped edge pixels at grazing angles.
+        # occluded like Minecraft. No cull flag (bars draw from both
+        # sides), no blend (opaque black), and no VKE_PIPE_LINES: the
+        # old 1-px/2-px line wireframe read as too faint, hovered just
+        # off the surface, and lineWidth > 1 needs the optional
+        # wideLines feature that not every GPU provides.
         # dig crack overlay (Minecraft destroy stages): a blended,
         # depth-tested slightly-inflated cube around the block being
         # dug; the fragment shader grows cracks from the dig progress

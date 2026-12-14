@@ -106,6 +106,7 @@ static int g_frame_draws = 0;   /* VKE_DEBUG_DRAW: draws per frame */
 static uint32_t cur_swap_image = 0;
 static int g_has_aniso = 0;
 static float g_max_aniso = 1.0f;   /* device limit (VkPhysicalDeviceLimits) */
+static int g_has_wide_lines = 0;   /* lineWidth > 1 support (block outline) */
 static int g_fb_w = 1600, g_fb_h = 900;
 
 /* ---- fps window title (replaces pg.display.set_caption) ---- */
@@ -497,6 +498,13 @@ static int pick_physical_device(void)
     VkPhysicalDeviceFeatures feats;
     vkGetPhysicalDeviceFeatures(pdev, &feats);
     g_has_aniso = feats.samplerAnisotropy ? 1 : 0;
+    /* BLOCK OUTLINE: wideLines (lineWidth > 1) is an optional Vulkan
+     * feature -- nearly universal on desktop GPUs, absent on some
+     * mobile/embedded. Supported: the selection outline draws 2 px wide
+     * ("a bit more obvious" than the old 1 px hairline); unsupported:
+     * it stays a crisp 1 px line (spec forbids other values). */
+    g_has_wide_lines = feats.wideLines ? 1 : 0;
+    fprintf(stderr, "[vke] device features: wideLines=%d\n", g_has_wide_lines);
     return 0;
 }
 
@@ -517,6 +525,7 @@ static int create_logical_device(void)
     const char *exts[1] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
     VkPhysicalDeviceFeatures feats = {0};
     feats.samplerAnisotropy = g_has_aniso ? VK_TRUE : VK_FALSE;
+    feats.wideLines = g_has_wide_lines ? VK_TRUE : VK_FALSE;
 
     VkDeviceCreateInfo ci = {0};
     ci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -1427,6 +1436,12 @@ void vke_end_frame(void)
             snprintf(title, sizeof(title),
                      "Minecraft (Mojo + Vulkan) -- %d fps", fps);
             vke_sdl_set_title(title);
+            /* VKE_FPS_LOG=1: also log fps + avg frame time to stderr
+             * (headless/automated performance runs -- the window title
+             * is not observable there) */
+            if (getenv("VKE_FPS_LOG"))
+                fprintf(stderr, "[vke] fps=%d avg_frame_ms=%.2f\n",
+                        fps, 1000.0 * g_fps_accum / (double)g_frames);
             g_frames = 0;
             g_fps_t0 = now;
         }
@@ -1624,7 +1639,13 @@ int64_t vke_pipeline_create(const char *name, int vfmt, uint32_t flags)
     rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     rs.cullMode = (flags & VKE_PIPE_CULL) ? VK_CULL_MODE_BACK_BIT
                                           : VK_CULL_MODE_NONE;
-    rs.lineWidth = 1.0f;
+    /* BLOCK OUTLINE THICKNESS: the selection outline (VKE_PIPE_LINES)
+     * draws 2 px wide when the device supports wideLines -- a thin
+     * 1-px hairline read as too faint at some block edges. Every other
+     * pipeline keeps the default 1 px (Vulkan requires 1.0 without the
+     * wideLines feature). */
+    rs.lineWidth = ((flags & VKE_PIPE_LINES) && g_has_wide_lines)
+                       ? 2.0f : 1.0f;
 
     VkPipelineMultisampleStateCreateInfo ms = {0};
     ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
@@ -1720,7 +1741,7 @@ void vke_pipeline_bind(int64_t handle)
  * voxel-edit rebuilds reuse freed regions instead of leaking space.
  * ------------------------------------------------------------------ */
 #define ARENA_BLOCK_BYTES ((size_t)64 * 1024 * 1024)   /* 64 MiB */
-#define ARENA_MAX_BLOCKS  96                            /* 6 GiB cap */
+#define ARENA_MAX_BLOCKS  128                           /* 8 GiB cap */
 
 typedef struct {
     VkDeviceMemory mem;

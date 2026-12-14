@@ -133,8 +133,9 @@ def run_world_bench() raises:
 
     # draw-call upper bound: non-empty chunks within a few render-distance
     # settings of the region center (a real frame additionally frustum-
-    # culles to roughly a third of these)
-    var rds = [4, 8, 16, 24]
+    # culles to roughly a third of these, and the fog-wall cull drops
+    # everything past the fog end)
+    var rds = [4, 8, 16, 24, 32, 48]
     for rdi in rds:
         var rblocks = Float64(rdi * CHUNK_SIZE)
         var r2 = rblocks * rblocks

@@ -53,8 +53,11 @@ struct Scene:
         self.clouds.build(state, spawn_cx, spawn_cz)
         self.ui.build(self.pipes.ui)
 
-    def update(mut self, cam: Camera, mut state: NoiseState) raises:
-        self.world.update(cam)
+    def update(mut self, cam: Camera, mut state: NoiseState,
+               delta_ms: Float64 = -1.0) raises:
+        # delta_ms: last frame's duration (VKE_TIME frame timer) --
+        # world.update scales its streaming budgets with it
+        self.world.update(cam, delta_ms)
         self.voxel_marker.update(self.world.voxel_handler)
         self.clouds.update(cam, state)
 

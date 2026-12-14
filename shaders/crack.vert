@@ -1,6 +1,8 @@
 #version 450
-/* crack.vert -- Minecraft-style dig crack overlay, drawn as a slightly
- * inflated cube around the block currently being dug (see voxel_marker.mojo).
+/* crack.vert -- Minecraft-style dig crack overlay, drawn as a cube
+ * flushed ON the block's faces (0.2% inflation = 0.001 blocks, just
+ * enough to win the depth test without reading as floating; the old
+ * 2% inflation hovered visibly above the texture -- v7).
  * push.misc.x carries the dig progress (0..1) from world.update_interaction;
  * it is passed to the fragment shader, which grows a destroy-stage pattern
  * like Minecraft's destroy_stage_0..9 textures. Same vertex layout as
@@ -28,5 +30,5 @@ void main() {
     v_uv = in_tex_coord_0;
     v_progress = push.misc.x;
     gl_Position = globals.m_proj * globals.m_view * push.m_model *
-                  vec4((in_position - 0.5) * 1.02 + 0.5, 1.0);
+                  vec4((in_position - 0.5) * 1.002 + 0.5, 1.0);
 }

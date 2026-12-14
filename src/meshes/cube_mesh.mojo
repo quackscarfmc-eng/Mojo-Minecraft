@@ -11,6 +11,7 @@
 # buffer: no helpers, no heap, no leak, byte-identical vertex stream.
 
 from meshes.base_mesh import BaseMesh
+from settings import SELECTION_BAR_T, SELECTION_BAR_MITER
 from vk import vke_scratch_f32, vke_mesh_create_f32
 
 comptime CUBE_VERT_COUNT = 36
@@ -58,54 +59,114 @@ struct CubeMesh(ImplicitlyCopyable):
         self.mesh.render()
 
 
-# SELECTION-BOX REWORK: the block outline under the crosshair is now a
-# WIREFRAME cube (12 edges = 24 vertices) drawn through the LINE_LIST
-# "voxel_marker" pipeline (VKE_PIPE_LINES) -- a thin 1-px black box,
-# Minecraft-style. The old textured cube (frame.png + additive red
-# tint) drew its edges as texture borders, which thinned out and
-# dropped out at grazing angles ("doesn't always show clearly, or at
-# all on some edges of blocks"). Geometry lines cannot drop out.
-comptime LINE_CUBE_VERT_COUNT = 24
+# SELECTION-BOX REWORK (v7, slimmed in v8): the block outline
+# under the crosshair is a 3D frame -- 12 thin square-section
+# BARS (0.02-block cross-section in v8, down from v7's 0.05),
+# one centered on each cube edge, drawn as plain triangles through
+# the (now triangle-topology) "voxel_marker" pipeline. Each bar
+# STRADDLES the block surface: the outer half covers the outer
+# strip of the block's own texture (the outline reads as a border
+# drawn ON the face, not a hairline floating a few pixels above it),
+# while the buried half is depth-hidden by the block itself. Edges
+# pressed against solid neighbor blocks stay depth-occluded, like
+# Minecraft's selection box. Bars of the three edge families carry
+# slightly different cross-section offsets so no two bars ever share
+# an exposed face plane where they meet at a corner (coplanar faces
+# would z-fight); there is no depth-bias trickery and no reliance on
+# the optional wideLines feature (the v6 2-px line still read as too
+# faint, and GPUs without wideLines drew 1 px).
+comptime FRAME_VERT_COUNT = 12 * 36
 
 
-def line_cube_vertex_data() raises -> Pointer[Float32, MutUntrackedOrigin]:
-    # the 12 edges of the unit cube as consecutive vertex pairs, in the
-    # pipeline's 5-float layout (u, v unused for lines, x, y, z in [0,1])
-    #   bottom ring, top ring, then the 4 vertical edges
-    var table = [
-        # bottom ring (y = 0)
-        0, 0, 0, 0, 0,   1, 0, 1, 0, 0,
-        1, 0, 1, 0, 0,   1, 0, 1, 0, 1,
-        1, 0, 1, 0, 1,   0, 0, 0, 0, 1,
-        0, 0, 0, 0, 1,   0, 0, 0, 0, 0,
-        # top ring (y = 1)
-        0, 0, 0, 1, 0,   1, 0, 1, 1, 0,
-        1, 0, 1, 1, 0,   1, 0, 1, 1, 1,
-        1, 0, 1, 1, 1,   0, 0, 0, 1, 1,
-        0, 0, 0, 1, 1,   0, 0, 0, 1, 0,
-        # vertical edges
-        0, 0, 0, 0, 0,   0, 0, 0, 1, 0,
-        1, 0, 1, 0, 0,   1, 0, 1, 1, 0,
-        1, 0, 1, 0, 1,   1, 0, 1, 1, 1,
-        0, 0, 0, 0, 1,   0, 0, 0, 1, 1,
+def _frame_emit_box(data: Pointer[Float32, MutUntrackedOrigin], base: Int,
+                    x0: Float64, y0: Float64, z0: Float64,
+                    x1: Float64, y1: Float64, z1: Float64) -> Int:
+    # append one axis-aligned box (6 faces = 12 triangles = 36 vertices)
+    # in the pipeline's 5-float (u, v, x, y, z) layout; u/v stay 0 (the
+    # outline draws flat black). Winding does not matter: the outline
+    # pipeline draws without back-face culling. Returns the next float
+    # index. Corner bit convention: idx = bit_x | bit_y<<1 | bit_z<<2.
+    var xs = [x0, x1]
+    var ys = [y0, y1]
+    var zs = [z0, z1]
+    var quads = [
+        3, 7, 6, 2,   # +Y
+        0, 4, 5, 1,   # -Y
+        1, 3, 7, 5,   # +X
+        0, 2, 6, 4,   # -X
+        4, 5, 7, 6,   # +Z
+        0, 1, 3, 2,   # -Z
     ]
-    var data = vke_scratch_f32(LINE_CUBE_VERT_COUNT * 5 * 4)
-    for i in range(LINE_CUBE_VERT_COUNT * 5):
-        data[unsafe_offset=i] = Float32(table[i])
+    var w = base
+    for q in range(0, 6):
+        var c0 = quads[q * 4]
+        var c1 = quads[q * 4 + 1]
+        var c2 = quads[q * 4 + 2]
+        var c3 = quads[q * 4 + 3]
+        var tri = [c0, c1, c2, c0, c2, c3]
+        for k in range(0, 6):
+            var idx = tri[k]
+            data[unsafe_offset=w] = Float32(0.0)
+            data[unsafe_offset=w + 1] = Float32(0.0)
+            data[unsafe_offset=w + 2] = Float32(xs[idx & 1])
+            data[unsafe_offset=w + 3] = Float32(ys[(idx >> 1) & 1])
+            data[unsafe_offset=w + 4] = Float32(zs[(idx >> 2) & 1])
+            w += 5
+    return w
+
+
+def selection_frame_vertex_data() raises -> Pointer[Float32, MutUntrackedOrigin]:
+    # the 12 cube-edge bars around the unit cube [0,1]^3. Cross-section
+    # half-sizes and length overshoots per family (t = SELECTION_BAR_T/2,
+    # m = SELECTION_BAR_MITER), chosen so that along every axis the
+    # three families expose pairwise DISTINCT face planes:
+    #   X bars: cross (y, z) = (t, t);   length caps x = +-t
+    #   Y bars: cross (x, z) = (t-m, t+m); length caps y = +-(t+m)
+    #   Z bars: cross (x, y) = (t+m, t-m); length caps z = +-(t-m)
+    var t = SELECTION_BAR_T * 0.5
+    var m = SELECTION_BAR_MITER
+    var data = vke_scratch_f32(FRAME_VERT_COUNT * 5 * 4)
+    var base = 0
+    # family X: 4 bars along x at each (y, z) block edge
+    for ey in range(0, 2):
+        for ez in range(0, 2):
+            var y0 = Float64(ey) - t
+            var y1 = Float64(ey) + t
+            var z0 = Float64(ez) - t
+            var z1 = Float64(ez) + t
+            base = _frame_emit_box(data, base, -t, y0, z0, 1.0 + t, y1, z1)
+    # family Y: 4 vertical bars at each (x, z) block edge
+    for ex in range(0, 2):
+        for ez in range(0, 2):
+            var x0 = Float64(ex) - (t - m)
+            var x1 = Float64(ex) + (t - m)
+            var z0 = Float64(ez) - (t + m)
+            var z1 = Float64(ez) + (t + m)
+            base = _frame_emit_box(data, base, x0, -(t + m), z0,
+                                   x1, 1.0 + (t + m), z1)
+    # family Z: 4 bars along z at each (x, y) block edge
+    for ex in range(0, 2):
+        for ey in range(0, 2):
+            var x0 = Float64(ex) - (t + m)
+            var x1 = Float64(ex) + (t + m)
+            var y0 = Float64(ey) - (t - m)
+            var y1 = Float64(ey) + (t - m)
+            base = _frame_emit_box(data, base, x0, y0, -(t - m),
+                                   x1, y1, 1.0 + (t - m))
     return data
 
 
-struct LineCubeMesh(ImplicitlyCopyable):
+struct SelectionFrameMesh(ImplicitlyCopyable):
     var mesh: BaseMesh
 
     def __init__(out self):
         self.mesh = BaseMesh()
 
     def create(mut self) raises:
-        self.mesh.count = LINE_CUBE_VERT_COUNT
-        var data = line_cube_vertex_data()
+        self.mesh.count = FRAME_VERT_COUNT
+        var data = selection_frame_vertex_data()
         self.mesh.handle = vke_mesh_create_f32(
-            data, LINE_CUBE_VERT_COUNT * 5 * 4, LINE_CUBE_VERT_COUNT
+            data, FRAME_VERT_COUNT * 5 * 4, FRAME_VERT_COUNT
         )
 
     def render(self) raises:

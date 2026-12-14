@@ -1,20 +1,20 @@
 #version 450
 /* voxel_marker.vert -- Minecraft-style block selection outline.
  *
- * SELECTION-BOX REWORK: the outline is no longer a textured triangle
- * cube (frame.png with an additive red tint). It is now a 1-px BLACK
- * WIREFRAME cube drawn as LINE_LIST geometry (12 edges, 24 vertices --
- * see meshes/cube_mesh.mojo LineCubeMesh and the VKE_PIPE_LINES
- * pipeline flag). Geometry lines keep a constant screen width and cover
- * their pixels directly, so -- unlike texture-sampled borders that
- * thin out and drop out at grazing angles -- every visible edge of the
- * targeted block gets a crisp, unbroken outline.
+ * SELECTION-BOX REWORK (v7): the outline is a BOLD frame of 12 thin
+ * square-section BARS (SelectionFrameMesh, 432 vertices of plain
+ * triangles), one bar centered on each cube edge. The bar geometry
+ * STRADDLES the block surface by construction (half the cross-section
+ * inside the block, half outside), so it is drawn ON the block's own
+ * texture -- there is no shader-side inflation and no z-fighting:
+ * bar faces sit 0.023..0.027 blocks off the block faces and against
+ * the edges, never coplanar with them. The v6 wireframe grew the cube
+ * by 0.4% (1.004) which left the outline visibly floating a few
+ * pixels above the texture; that scale factor is gone.
  *
- * The cube is inflated ~0.2% (0.002 blocks, like Minecraft's
- * selection-box grow(0.002)) around the targeted block so the lines
- * never z-fight with the block's own faces; edges buried against solid
- * neighbor blocks are still depth-occluded, exactly like Minecraft.
- * mode_id/misc.x is no longer used for coloring (the outline is always
+ * Edges buried against solid neighbor blocks stay depth-occluded
+ * (the neighbor's face covers the bar's outer half), exactly like
+ * Minecraft. mode_id/misc.x stays unused (the outline is always
  * black); the dig-crack overlay is a separate pipeline (crack.vert).
  */
 
@@ -35,7 +35,6 @@ layout(push_constant) uniform Push {
 } push;
 
 void main() {
-    vec3 p = (in_position - 0.5) * 1.004 + 0.5;   /* grow 0.002 blocks */
     gl_Position = globals.m_proj * globals.m_view * push.m_model *
-                  vec4(p, 1.0);
+                  vec4(in_position, 1.0);
 }

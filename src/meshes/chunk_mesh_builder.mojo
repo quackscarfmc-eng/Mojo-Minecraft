@@ -149,8 +149,19 @@ def _is_sky(nh: MeshNeighborhood, ax: Int, ay: Int, az: Int) -> Bool:
     return ay >= h - CAVE_TOP_MARGIN
 
 
-def build_chunk_mesh(nh: MeshNeighborhood, cy: Int) raises \
+def build_chunk_mesh(nh: MeshNeighborhood, cy: Int,
+                       want_caves: Bool = True) raises \
         -> Tuple[Int, Int, Pointer[UInt32, MutUntrackedOrigin]]:
+    # CAVE-MESH GATING: want_caves=False (set for columns beyond
+    # CAVE_MESH_CHUNKS of the camera) drops the CAVE stream entirely --
+    # cave chunks are only ever drawn while the camera is underground
+    # and within RENDER_DIST_CAVE blocks, so meshing them for the far
+    # field would spend ~80% of all vertex memory (and meshing time) on
+    # vertices that can never be seen. The streaming pass remeshes a
+    # column with its cave stream when the camera comes near
+    # (world._cave_rings), before the camera can ever be underground
+    # within RENDER_DIST_CAVE of it.
+    #
     # Two vertex streams per chunk:
     #   * SURFACE -- faces whose air cell lies at/above the heightmap
     #     (terrain skin, cliffs, tree canopies, ocean floor): always drawn.
@@ -166,6 +177,21 @@ def build_chunk_mesh(nh: MeshNeighborhood, cy: Int) raises \
     var vertex_data = vke_scratch_u32(MAX_CHUNK_VERTEX_BYTES)
     var cave_data = mem_malloc_u32(MAX_CHUNK_VERTEX_U32)
     var pad = mem_malloc_u8(PAD_VOL)
+
+    # STORED-RANGE GUARD (memory-trimmed columns): the center column's
+    # voxel buffer only extends to its stored_chunks (the local terrain
+    # max); vertical chunks above it are implicit AIR. Reading their
+    # (nonexistent) bytes used to be harmless when every column had a
+    # full 576 KiB zeroed buffer; the trimmed buffers make it an
+    # out-of-bounds read. Chunks past the stored range have no solid
+    # voxels by definition -> no faces -> return the empty mesh.
+    var center_stored = Int(nh.stored[unsafe_offset=4])
+    if center_stored <= 0 or cy >= center_stored:
+        mem_free(pad)
+        mem_free(cave_data)
+        var empty = mem_malloc_u32(1)
+        empty[unsafe_offset=0] = 0
+        return (0, 0, empty)
 
     var cx0 = Int(nh.cx0)
     var cz0 = Int(nh.cz0)
@@ -260,10 +286,11 @@ def build_chunk_mesh(nh: MeshNeighborhood, cy: Int) raises \
                         else:
                             index = add_data6(vertex_data, index, v0, v3, v2, v0, v2, v1)
                     else:
-                        if flip_id:
-                            cave_index = add_data6(cave_data, cave_index, v1, v0, v3, v1, v3, v2)
-                        else:
-                            cave_index = add_data6(cave_data, cave_index, v0, v3, v2, v0, v2, v1)
+                        if want_caves:
+                            if flip_id:
+                                cave_index = add_data6(cave_data, cave_index, v1, v0, v3, v1, v3, v2)
+                            else:
+                                cave_index = add_data6(cave_data, cave_index, v0, v3, v2, v0, v2, v1)
 
                 # ---- bottom face ----
                 n = c - PAD_AREA
@@ -295,10 +322,11 @@ def build_chunk_mesh(nh: MeshNeighborhood, cy: Int) raises \
                         else:
                             index = add_data6(vertex_data, index, v0, v2, v3, v0, v1, v2)
                     else:
-                        if flip_id:
-                            cave_index = add_data6(cave_data, cave_index, v1, v3, v0, v1, v2, v3)
-                        else:
-                            cave_index = add_data6(cave_data, cave_index, v0, v2, v3, v0, v1, v2)
+                        if want_caves:
+                            if flip_id:
+                                cave_index = add_data6(cave_data, cave_index, v1, v3, v0, v1, v2, v3)
+                            else:
+                                cave_index = add_data6(cave_data, cave_index, v0, v2, v3, v0, v1, v2)
 
                 # ---- right face (x+) ----
                 n = c + 1
@@ -330,10 +358,11 @@ def build_chunk_mesh(nh: MeshNeighborhood, cy: Int) raises \
                         else:
                             index = add_data6(vertex_data, index, v0, v1, v2, v0, v2, v3)
                     else:
-                        if flip_id:
-                            cave_index = add_data6(cave_data, cave_index, v3, v0, v1, v3, v1, v2)
-                        else:
-                            cave_index = add_data6(cave_data, cave_index, v0, v1, v2, v0, v2, v3)
+                        if want_caves:
+                            if flip_id:
+                                cave_index = add_data6(cave_data, cave_index, v3, v0, v1, v3, v1, v2)
+                            else:
+                                cave_index = add_data6(cave_data, cave_index, v0, v1, v2, v0, v2, v3)
 
                 # ---- left face (x-) ----
                 n = c - 1
@@ -365,10 +394,11 @@ def build_chunk_mesh(nh: MeshNeighborhood, cy: Int) raises \
                         else:
                             index = add_data6(vertex_data, index, v0, v2, v1, v0, v3, v2)
                     else:
-                        if flip_id:
-                            cave_index = add_data6(cave_data, cave_index, v3, v1, v0, v3, v2, v1)
-                        else:
-                            cave_index = add_data6(cave_data, cave_index, v0, v2, v1, v0, v3, v2)
+                        if want_caves:
+                            if flip_id:
+                                cave_index = add_data6(cave_data, cave_index, v3, v1, v0, v3, v2, v1)
+                            else:
+                                cave_index = add_data6(cave_data, cave_index, v0, v2, v1, v0, v3, v2)
 
                 # ---- back face (z-) ----
                 n = c - PAD
@@ -400,10 +430,11 @@ def build_chunk_mesh(nh: MeshNeighborhood, cy: Int) raises \
                         else:
                             index = add_data6(vertex_data, index, v0, v1, v2, v0, v2, v3)
                     else:
-                        if flip_id:
-                            cave_index = add_data6(cave_data, cave_index, v3, v0, v1, v3, v1, v2)
-                        else:
-                            cave_index = add_data6(cave_data, cave_index, v0, v1, v2, v0, v2, v3)
+                        if want_caves:
+                            if flip_id:
+                                cave_index = add_data6(cave_data, cave_index, v3, v0, v1, v3, v1, v2)
+                            else:
+                                cave_index = add_data6(cave_data, cave_index, v0, v1, v2, v0, v2, v3)
 
                 # ---- front face (z+) ----
                 n = c + PAD
@@ -435,10 +466,11 @@ def build_chunk_mesh(nh: MeshNeighborhood, cy: Int) raises \
                         else:
                             index = add_data6(vertex_data, index, v0, v2, v1, v0, v3, v2)
                     else:
-                        if flip_id:
-                            cave_index = add_data6(cave_data, cave_index, v3, v1, v0, v3, v2, v1)
-                        else:
-                            cave_index = add_data6(cave_data, cave_index, v0, v2, v1, v0, v3, v2)
+                        if want_caves:
+                            if flip_id:
+                                cave_index = add_data6(cave_data, cave_index, v3, v1, v0, v3, v2, v1)
+                            else:
+                                cave_index = add_data6(cave_data, cave_index, v0, v2, v1, v0, v3, v2)
 
     mem_free(pad)
     # cave_data is uploaded by the caller before it is freed

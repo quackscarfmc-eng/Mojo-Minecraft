@@ -46,7 +46,9 @@ from settings import (
     TREE_PROBABILITY, TREE_HEIGHT, TREE_H_HEIGHT, TREE_H_WIDTH,
     WATER_LINE,
 )
-from worldgrid import COL_CHUNKS, ChunkColumn, ring_len, ring_cell
+from worldgrid import (
+    COL_CHUNKS, ChunkColumn, column_alloc_voxels, ring_len, ring_cell,
+)
 
 # ---- terrain shape (tuned against a Python opensimplex prototype) ----
 comptime WARP_FREQ: Float64 = 0.004     # domain-warp frequency
@@ -299,7 +301,9 @@ def generate_column(mut state: NoiseState,
     # col.stored_chunks / col.meshed set for grid placement.
     var wx0 = Int(col.cx) << CHUNK_SHIFT
     var wz0 = Int(col.cz) << CHUNK_SHIFT
-    var voxels = col.voxels
+    # NOTE: `voxels` is NOT captured here -- the voxel buffer is
+    # allocated further below (sized to the column's terrain), and the
+    # local must re-read col.voxels AFTER column_alloc_voxels runs.
 
     # per-column deterministic RNG (biome dither + tree placement)
     var col_state = state
@@ -379,9 +383,21 @@ def generate_column(mut state: NoiseState,
         stored = CAVE_STEP + 2
     if stored > COL_CHUNKS:
         stored = COL_CHUNKS
-    col.stored_chunks = Int32(stored)
+    # MEMORY PERF: the voxel buffer is sized to the column's ACTUAL
+    # terrain (~4-6 of the 18 possible vertical chunks) instead of the
+    # full 576 KiB column -- at 64-chunk render distance the pool holds
+    # ~19k columns and the full-size buffers summed to 11 GB of mostly
+    # zeroes. Stored before any voxel write below (phases B/C only write
+    # lattice scratch / voxels below the stored ceiling).
+    if Int(col.stored_chunks) == 0:
+        column_alloc_voxels(col, stored)
+    # (re-)capture AFTER the allocation above replaced the sentinel
+    var voxels = col.voxels
     col.gen_mask = 0
     col.meshed = False
+    col.surf_mask = 0
+    col.cave_mask = 0
+    col.has_caves = False
 
     # ---------- phase B: cave lattice (9 x 9 x ly_top) ----------
     # Lattice point (lx, ly, lz) sits at local (lx*4, ly*4, lz*4) and is

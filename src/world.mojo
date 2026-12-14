@@ -29,7 +29,7 @@
 # Voxel edits resolve their target chunk through the grid and rebuild
 # only the affected chunk meshes (plus boundary neighbors).
 
-from std.math import floor
+from std.math import floor, sqrt
 
 from glm import IVec3, ivec3, Vec3
 from noise import NoiseState
@@ -42,6 +42,7 @@ from worldgrid import (
     WorldGrid, MeshNeighborhood, grid_get, grid_place,
     grid_remove, grid_voxel_id, grid_is_solid, grid_fill_neighborhood,
     COL_CHUNKS, COL_MAX_BYTES, ring_len, ring_cell, column_alloc,
+    column_alloc_voxels, bit_index_lowest,
 )
 from world_objects.chunk import rec_build_mesh, rec_render, rec_reset
 from settings import (
@@ -49,7 +50,8 @@ from settings import (
     RENDER_DIST_CHUNKS_DEFAULT, RENDER_DIST_CHUNKS_MIN,
     RENDER_DIST_CHUNKS_MAX, LOAD_MARGIN_CHUNKS, UNLOAD_MARGIN_CHUNKS,
     MESH_MARGIN_CHUNKS, FADE_BLOCKS, DRAW_SLACK_BLOCKS, PRELOAD_MESH_RINGS,
-    RENDER_DIST_CAVE, GEN_BUDGET_MS, MESH_BUDGET_MS, UNLOAD_PER_FRAME,
+    RENDER_DIST_CAVE, CAVE_MESH_CHUNKS, STREAM_SHARE, STREAM_SHARE_MIN_MS,
+    STREAM_SHARE_MAX_MS, GEN_BUDGET_MS, MESH_BUDGET_MS, UNLOAD_PER_FRAME,
     SEED_DEFAULT, DIRT, SAND, WOOD,
     PLAYER_HW, PLAYER_HEIGHT, PLACE_REPEAT_MS, BEDROCK_Y,
 )
@@ -105,6 +107,27 @@ struct World:
     # always materializes behind 100% fog -- see _built_radius() /
     # fog_cap_blocks().
     var built_radius_chunks: Int
+    # ---- STREAMING PERF: incremental frontier caches ------------------
+    # The streaming scans used to re-walk EVERY Chebyshev ring around the
+    # camera every frame (at 64-chunk render distance: ~19k columns x 3
+    # scans = ~55k hash probes/frame just to discover there is nothing
+    # to do). Each scan now remembers the largest radius R around the
+    # last camera chunk whose columns are ALL done (gen / meshed /
+    # cave-meshed) and only walks rings R.. outward -- the first ring
+    # that still contains work. When the camera moves by Chebyshev
+    # `move` chunks, every "done" radius only loses `move` rings (a
+    # column at new ring r was at old ring <= r + move), so the caches
+    # shrink by exactly the move distance and the invariant holds;
+    # unloaded columns sit strictly beyond the load radius, which is
+    # always >= every cached radius, so nothing inside a cache can
+    # regress. A render-distance change resets the caches (full rescan
+    # -- rare, and the scan is what is being optimized).
+    var gen_done_r: Int       # rings < gen_done_r: generated
+    var mesh_done_r: Int      # rings < mesh_done_r: meshed (surface)
+    var cave_done_r: Int     # rings < cave_done_r: cave-stream complete
+    var last_ccx: Int         # camera chunk the caches are valid for
+    var last_ccz: Int
+    var unload_scan_due: Bool  # camera/render-dist changed: rescan pool
     var gen_state: NoiseState     # noise tables + seed for get_height()
     var seed: Int
     var mesh_upload: Bool         # False = headless test mode (no GPU)
@@ -152,6 +175,12 @@ struct World:
         if pre_r > PRELOAD_MESH_RINGS:
             pre_r = PRELOAD_MESH_RINGS
         self.built_radius_chunks = pre_r
+        self.gen_done_r = 0
+        self.mesh_done_r = 0
+        self.cave_done_r = 0
+        self.last_ccx = 0x7FFFFFFF      # force a first-frame "move"
+        self.last_ccz = 0x7FFFFFFF
+        self.unload_scan_due = True
         self.gen_state = NoiseState(1)
         self.seed = SEED_DEFAULT
         self.mesh_upload = True
@@ -172,6 +201,12 @@ struct World:
         var rb = Float64(chunks) * Float64(CHUNK_SIZE) \
             + FADE_BLOCKS + DRAW_SLACK_BLOCKS
         self.render_dist2 = rb * rb
+        # the meshed/generated sets shrink or grow: rescan the frontiers
+        # (cheap; happens only on a slider change)
+        self.gen_done_r = 0
+        self.mesh_done_r = 0
+        self.cave_done_r = 0
+        self.unload_scan_due = True
 
     def mesh_radius_chunks(self) -> Int:
         # chunks are MESHED (and drawn, translucent) out to this ring:
@@ -211,8 +246,14 @@ struct World:
 
         grid_place(self.grid, cx, cz, col)
 
-    def mesh_column(mut self, cx: Int, cz: Int, upload: Bool) raises:
-        # mesh every non-empty chunk of one column (neighbors must exist)
+    def mesh_column(mut self, cx: Int, cz: Int, upload: Bool,
+                   want_caves: Bool = True) raises:
+        # mesh every non-empty chunk of one column (neighbors must
+        # exist). want_caves=False (columns beyond CAVE_MESH_CHUNKS of
+        # the camera) skips the cave stream entirely -- see
+        # chunk_mesh_builder.build_chunk_mesh. The per-chunk surf/cave
+        # draw masks are synced here, so world.render() never iterates
+        # chunks that cannot draw.
         var slot = grid_get(self.grid, cx, cz)
         if slot < 0:
             return
@@ -227,71 +268,191 @@ struct World:
             col.heights, col.cx, col.cz,
         )
         grid_fill_neighborhood(self.grid, nh, cx, cz)
+        var smask = 0
+        var cmask = 0
         for cy in range(COL_CHUNKS):
             var rec = col.recs[unsafe_offset=cy]
             if rec.is_empty:
                 continue
-            rec_build_mesh(rec, nh, cy, up)
+            rec_build_mesh(rec, nh, cy, up, want_caves)
+            if rec.surf_count > 0:
+                smask |= 1 << cy
+            if rec.cave_count > 0:
+                cmask |= 1 << cy
             col.recs[unsafe_offset=cy] = rec
+        # direct stores: indexing the pool copies the struct (Mojo value
+        # semantics), so the fields must be written through the pointer
         self.grid.cols[unsafe_offset=slot].meshed = True
+        self.grid.cols[unsafe_offset=slot].surf_mask = smask
+        self.grid.cols[unsafe_offset=slot].cave_mask = cmask
+        self.grid.cols[unsafe_offset=slot].has_caves = want_caves
 
-    # ---- streaming ----
+    # ---- streaming (INCREMENTAL FRONTIERS) ----
+    #
+    # PERF: the scans below cache their progress in gen_done_r /
+    # mesh_done_r / cave_done_r (rings around the camera whose columns
+    # are ALL done) and only walk the first possibly-incomplete ring
+    # outward. The old full rescan of every ring cost ~55k hash-table
+    # probes per frame at 64-chunk render distance even with the world
+    # fully streamed; the cached version is ring-local while streaming
+    # and near-zero at rest. The caches shrink by the camera's Chebyshev
+    # move distance on a chunk crossing (a column at new ring r was at
+    # old ring <= r + move), which keeps the invariant without rescans.
 
-    def _gen_rings(mut self, cam: Camera, budget_ms: Float64) raises -> Bool:
-        # generate columns nearest-first out to mesh_r + LOAD_R; True when
-        # complete
+    def _frontier_shrink(mut self, pcx: Int, pcz: Int):
+        # camera chunk changed: shrink the cached "done" radii by the
+        # Chebyshev move distance (see the invariant note above), so no
+        # ring inside a cache can be un-done without being re-walked
+        var move = max(abs(pcx - self.last_ccx), abs(pcz - self.last_ccz))
+        if move > 0:
+            if move > self.gen_done_r:
+                self.gen_done_r = 0
+            else:
+                self.gen_done_r -= move
+            if move > self.mesh_done_r:
+                self.mesh_done_r = 0
+            else:
+                self.mesh_done_r -= move
+            if move > self.cave_done_r:
+                self.cave_done_r = 0
+            else:
+                self.cave_done_r -= move
+            self.unload_scan_due = True
+        self.last_ccx = pcx
+        self.last_ccz = pcz
+
+    def _camera_chunk(self, cam: Camera) -> Tuple[Int, Int]:
+        return (
+            Int(floor(Float64(cam.position[0]) / CHUNK_SIZE)),
+            Int(floor(Float64(cam.position[2]) / CHUNK_SIZE)),
+        )
+
+    def _gen_rings(mut self, pcx: Int, pcz: Int,
+                   budget_ms: Float64) raises -> Bool:
+        # generate columns nearest-first out to mesh_r + LOAD_R; True
+        # when complete. Scans start at gen_done_r (all inner rings are
+        # already generated) and advance the cache past every ring that
+        # turns out to be complete.
         var t0 = vke_time_ns()
-        var pcx = Int(floor(Float64(cam.position[0]) / CHUNK_SIZE))
-        var pcz = Int(floor(Float64(cam.position[2]) / CHUNK_SIZE))
         var load_r = self.mesh_radius_chunks() + LOAD_MARGIN_CHUNKS
-        for r in range(0, load_r + 1):
-            for k in range(ring_len(r)):
+        var r = self.gen_done_r
+        while r <= load_r:
+            var k = 0
+            var ring_full = True
+            while k < ring_len(r):
                 var (dx, dz) = ring_cell(r, k)
                 if grid_get(self.grid, pcx + dx, pcz + dz) < 0:
                     self.generate_column_at(pcx + dx, pcz + dz)
                     self.stream_cols_gen += 1
+                    ring_full = False
                     if _ms_since(t0) >= budget_ms:
+                        self.gen_done_r = r
                         return False
+                k += 1
+            if ring_full:
+                self.gen_done_r = r + 1
+            r += 1
         return True
 
-    def _mesh_rings(mut self, cam: Camera, budget_ms: Float64) raises -> Bool:
+    def _mesh_rings(mut self, pcx: Int, pcz: Int,
+                    budget_ms: Float64) raises -> Bool:
         # mesh columns nearest-first out to the MESH radius (render
         # distance + the half-render margin); a column is meshable once
-        # all 8 neighbors are generated. True when done.
+        # all 8 neighbors are generated. Columns within CAVE_MESH_CHUNKS
+        # of the camera are meshed WITH their cave stream in one pass;
+        # farther columns are surface-only (the cave remesh frontier
+        # fills them when the camera approaches). True when done.
         var t0 = vke_time_ns()
-        var pcx = Int(floor(Float64(cam.position[0]) / CHUNK_SIZE))
-        var pcz = Int(floor(Float64(cam.position[2]) / CHUNK_SIZE))
         var rd = self.mesh_radius_chunks()
-        for r in range(0, rd + 1):
-            for k in range(ring_len(r)):
+        var r = self.mesh_done_r
+        while r <= rd:
+            var k = 0
+            var ring_full = True
+            while k < ring_len(r):
                 var (dx, dz) = ring_cell(r, k)
                 var cx = pcx + dx
                 var cz = pcz + dz
                 var slot = grid_get(self.grid, cx, cz)
                 if slot < 0:
-                    continue
-                var col = self.grid.cols[unsafe_offset=slot]
-                if col.meshed:
-                    continue
-                # full 8-neighborhood required (border voxels + AO)
-                var ok = True
-                for nz in range(-1, 2):
-                    for nx in range(-1, 2):
-                        if grid_get(self.grid, cx + nx, cz + nz) < 0:
-                            ok = False
-                if not ok:
-                    continue
-                self.mesh_column(cx, cz, True)
-                self.stream_chunks_meshed += 1
-                if _ms_since(t0) >= budget_ms:
-                    return False
+                    ring_full = False    # generation frontier not here yet
+                else:
+                    var col = self.grid.cols[unsafe_offset=slot]
+                    if not col.meshed:
+                        # full 8-neighborhood required (border voxels+AO)
+                        var ok = True
+                        for nz in range(-1, 2):
+                            for nx in range(-1, 2):
+                                if grid_get(self.grid, cx + nx, cz + nz) < 0:
+                                    ok = False
+                        if ok:
+                            self.mesh_column(cx, cz, True, r <= CAVE_MESH_CHUNKS)
+                            self.stream_chunks_meshed += 1
+                        ring_full = False
+                        if _ms_since(t0) >= budget_ms:
+                            self.mesh_done_r = r
+                            return False
+                k += 1
+            if ring_full:
+                self.mesh_done_r = r + 1
+            r += 1
         return True
 
-    def _unload_rings(mut self, cam: Camera) raises:
+    def _cave_rings(mut self, pcx: Int, pcz: Int,
+                    budget_ms: Float64) raises -> Bool:
+        # CAVE-MESH GATING remesh frontier: rebuild (with caves) the
+        # columns within CAVE_MESH_CHUNKS of the camera that were
+        # originally meshed surface-only. This does NOT touch
+        # mesh_done_r / the fog frontier: surface meshes are already
+        # correct, and cave meshes are only ever drawn while the camera
+        # is underground -- the camera approaches this ring from the
+        # outside, so the remesh completes long before it can matter
+        # (crossing a 32-block chunk at walk speed takes 6+ seconds;
+        # the whole 12-ring cave frontier is < 700 remeshes).
+        var t0 = vke_time_ns()
+        var top = self.mesh_radius_chunks()
+        if top > CAVE_MESH_CHUNKS:
+            top = CAVE_MESH_CHUNKS
+        var r = self.cave_done_r
+        while r <= top:
+            var k = 0
+            var ring_full = True
+            while k < ring_len(r):
+                var (dx, dz) = ring_cell(r, k)
+                var cx = pcx + dx
+                var cz = pcz + dz
+                var slot = grid_get(self.grid, cx, cz)
+                if slot < 0:
+                    ring_full = False    # generation frontier not here yet
+                else:
+                    var col = self.grid.cols[unsafe_offset=slot]
+                    if not col.meshed:
+                        ring_full = False    # surface mesh not there yet
+                    elif not col.has_caves:
+                        # surface-only column entering the cave radius:
+                        # remesh WITH the cave stream (mesh_column refuses
+                        # already-meshed columns: clear the flag first)
+                        ring_full = False
+                        self.grid.cols[unsafe_offset=slot].meshed = False
+                        self.mesh_column(cx, cz, True, True)
+                        self.stream_chunks_meshed += 1
+                        if _ms_since(t0) >= budget_ms:
+                            self.cave_done_r = r
+                            return False
+                    # else: meshed + has_caves -> done, keeps ring_full
+                k += 1
+            if ring_full:
+                self.cave_done_r = r + 1
+            r += 1
+        return True
+
+    def _unload_rings(mut self, pcx: Int, pcz: Int) raises:
         # free columns beyond the load radius (+ hysteresis ring); at most
-        # UNLOAD_PER_FRAME per frame so mesh-free fence waits stay short
-        var pcx = Int(floor(Float64(cam.position[0]) / CHUNK_SIZE))
-        var pcz = Int(floor(Float64(cam.position[2]) / CHUNK_SIZE))
+        # UNLOAD_PER_FRAME per frame so mesh-free fence waits stay short.
+        # PERF: only rescans the pool when the camera crossed a chunk
+        # boundary or the render distance changed -- with a static camera
+        # no column can cross the unload boundary.
+        if not self.unload_scan_due:
+            return
         var limit = self.mesh_radius_chunks() + LOAD_MARGIN_CHUNKS \
             + UNLOAD_MARGIN_CHUNKS
         var freed = 0
@@ -306,16 +467,17 @@ struct World:
                     freed += 1
                     self.stream_cols_freed += 1
                     if freed >= UNLOAD_PER_FRAME:
-                        return
+                        return          # still due: continue next frame
                     continue    # re-scan this slot (a free slot moved in)
             i += 1
+        self.unload_scan_due = False    # pool fully scanned: nothing due
 
-    def _built_radius(mut self, cam: Camera) raises:
-        # recompute the meshed frontier: the largest Chebyshev ring R
-        # (0..mesh radius) around the camera chunk whose columns are all
-        # present AND meshed. The first ring that still contains a missing
-        # or unmeshed column ends the scan (rings are visited nearest
-        # first, so everything inside R is verified).
+    def _built_radius(mut self, pcx: Int, pcz: Int):
+        # the meshed frontier: the largest Chebyshev ring R (0..mesh
+        # radius) around the camera chunk whose columns are all present
+        # AND meshed -- read directly from the cached mesh_done_r (the
+        # mesh scan verified exactly that set on its way outward; the
+        # cache shrinks with camera moves, see _frontier_shrink).
         #
         # A chunk at Chebyshev ring k has its nearest fragment at radial
         # distance >= (k-1) * CHUNK_SIZE for any camera offset inside its
@@ -323,27 +485,13 @@ struct World:
         # appear sits at radial distance >= R * CHUNK_SIZE -- capping the
         # fog end just below that hides ALL pop-in/pop-out, whatever the
         # streaming lag is (walking, flying, or a freshly raised render
-        # distance at 24..32 chunks). The half-render margin means R is
+        # distance at 32..64 chunks). The half-render margin means R is
         # normally render_dist + 3, well past the cutoff, so walking
         # never drags the fog wall inward.
-        var pcx = Int(floor(Float64(cam.position[0]) / CHUNK_SIZE))
-        var pcz = Int(floor(Float64(cam.position[2]) / CHUNK_SIZE))
         var rd = self.mesh_radius_chunks()
-        var built = rd
-        var hole = False
-        var r = 0
-        while r <= rd and not hole:
-            for k in range(ring_len(r)):
-                var (dx, dz) = ring_cell(r, k)
-                var slot = grid_get(self.grid, pcx + dx, pcz + dz)
-                var ok = False
-                if slot >= 0:
-                    ok = self.grid.cols[unsafe_offset=slot].meshed
-                if not ok:
-                    built = r - 1
-                    hole = True
-                    break
-            r += 1
+        var built = self.mesh_done_r - 1
+        if built > rd:
+            built = rd
         if built < 0:
             built = 0
         self.built_radius_chunks = built
@@ -370,17 +518,38 @@ struct World:
             cap = cutoff
         return cap
 
-    def update(mut self, cam: Camera) raises:
-        # per-frame streaming: edits ray -> unload -> generation -> meshing.
-        # Meshing runs every frame (columns whose 8-neighborhood exists are
-        # meshed) so the world fills in while the generation frontier is
-        # still expanding. The meshed frontier is then measured so the fog
-        # envelope (shader_program.update) can cap itself behind it.
+    def update(mut self, cam: Camera, delta_ms: Float64 = -1.0) raises:
+        # per-frame streaming: edits ray -> unload -> generation ->
+        # meshing -> cave remesh. Meshing runs every frame (columns whose
+        # 8-neighborhood exists are meshed) so the world fills in while
+        # the generation frontier is still expanding; the cave remesh
+        # frontier keeps the near field's cave streams ready. The meshed
+        # frontier is then read for the fog envelope
+        # (shader_program.update) to cap itself behind it.
+        #
+        # ADAPTIVE BUDGETS: delta_ms (the last frame's duration, supplied
+        # by main.mojo) scales the gen/mesh time budgets -- a fast frame
+        # grants more streaming, a slow frame backs off. The fixed 4+4 ms
+        # of the old code could eat 80% of a 100 FPS frame by themselves.
         ray_cast(self.voxel_handler, cam, self.grid)
-        self._unload_rings(cam)
-        var _gen_done = self._gen_rings(cam, GEN_BUDGET_MS)
-        var _mesh_done = self._mesh_rings(cam, MESH_BUDGET_MS)
-        self._built_radius(cam)
+        var (pcx, pcz) = self._camera_chunk(cam)
+        if pcx != self.last_ccx or pcz != self.last_ccz:
+            self._frontier_shrink(pcx, pcz)
+        self._unload_rings(pcx, pcz)
+        var gen_budget = GEN_BUDGET_MS
+        var mesh_budget = MESH_BUDGET_MS
+        if delta_ms > 0.0:
+            var share = delta_ms * STREAM_SHARE
+            if share < STREAM_SHARE_MIN_MS:
+                share = STREAM_SHARE_MIN_MS
+            if share > STREAM_SHARE_MAX_MS:
+                share = STREAM_SHARE_MAX_MS
+            gen_budget = share * 0.4
+            mesh_budget = share * 0.6
+        var _gen_done = self._gen_rings(pcx, pcz, gen_budget)
+        var _mesh_done = self._mesh_rings(pcx, pcz, mesh_budget)
+        var _ = self._cave_rings(pcx, pcz, mesh_budget)
+        self._built_radius(pcx, pcz)
         self.stream_frames += 1
 
     def preload_area(mut self, cx: Int, cz: Int) raises:
@@ -401,7 +570,18 @@ struct World:
         for r in range(0, mesh_r + 1):
             for k in range(ring_len(r)):
                 var (dx, dz) = ring_cell(r, k)
-                self.mesh_column(cx + dx, cz + dz, True)
+                self.mesh_column(cx + dx, cz + dz, True,
+                                 r <= CAVE_MESH_CHUNKS)
+        # the preloaded area is generated+meshed: the incremental
+        # frontiers start from it (avoids re-verifying ~600 columns on
+        # the first streamed frames; the first update() re-checks the
+        # outermost ring only)
+        self.last_ccx = cx
+        self.last_ccz = cz
+        self.gen_done_r = load_r
+        self.mesh_done_r = mesh_r + 1
+        self.cave_done_r = min(mesh_r, CAVE_MESH_CHUNKS) + 1
+        self.unload_scan_due = True
 
     # ---- rendering ----
 
@@ -420,16 +600,57 @@ struct World:
         # half-render fade band: alpha 1 at the cutoff, 0 at its far edge
         var fade_lo = Float64(self.render_dist_chunks) * Float64(CHUNK_SIZE)
         var fade_hi = fade_lo + FADE_BLOCKS
+        #
+        # FOG-WALL CULL: the fog is fully opaque at the fog end (see
+        # fog_cap_blocks / shader_program.update), so any chunk whose
+        # NEAREST bounding-box point sits past it is invisible -- drawing
+        # the translucent fade band beyond the cutoff was pure waste
+        # (the SEE-THROUGH fix already made the fog opaque AT the
+        # cutoff). Chunks appear as the fog end expands to reveal them,
+        # exactly as before, minus the hidden draws (~9% of columns at
+        # steady state, more while streaming lags).
+        var fog_end = self.fog_cap_blocks()
+        if fog_end < 1.0:
+            fog_end = 1.0
+        var fog_end2 = (fog_end + 1.0) * (fog_end + 1.0)
+        #
+        # RENDER-LOOP PERF: per column, (a) a single Chebyshev reject on
+        # the camera-chunk distance (the draw sphere is bounded, so
+        # columns outside it +1 ring cannot contribute), then (b) the
+        # column's surf/cave chunk BITMASKS replace the 18-rec probe --
+        # only chunks that actually carry mesh data are visited (a
+        # typical column has 1-2 surface chunks and its cave chunks are
+        # only iterated while the camera is underground).
+        var cam_cx = Int(floor(Float64(cam.position[0]) / CHUNK_SIZE))
+        var cam_cz = Int(floor(Float64(cam.position[2]) / CHUNK_SIZE))
+        var ring_cap = Int(
+            (sqrt(self.render_dist2) + Float64(CHUNK_SIZE))
+            / Float64(CHUNK_SIZE)
+        ) + 1
         for i in range(self.grid.col_count):
             var col = self.grid.cols[unsafe_offset=i]
             if not col.used:
                 continue
+            var dx = Int(col.cx) - cam_cx
+            var dz = Int(col.cz) - cam_cz
+            var ring = max(abs(dx), abs(dz))
+            if ring > ring_cap:
+                continue
+            var mask = col.surf_mask
+            if cam_under:
+                mask |= col.cave_mask
+            if mask == 0:
+                continue
             var cx = Int(col.cx)
             var cz = Int(col.cz)
-            for cy in range(COL_CHUNKS):
+            var m = mask
+            while m != 0:
+                var low = m & (-m)          # lowest set bit
+                var cy = bit_index_lowest(low)
+                m ^= low
                 var rec = col.recs[unsafe_offset=cy]
                 rec_render(rec, cam, rd2, cam_under, cd2, cx, cy, cz,
-                           fade_lo, fade_hi)
+                           fade_lo, fade_hi, fog_end2)
 
     # ---- voxel edits ----
 
@@ -448,8 +669,9 @@ struct World:
             return
         if mc > COL_CHUNKS:
             mc = COL_CHUNKS
-        var new_vox = mem_malloc_u8(COL_MAX_BYTES)
-        mem_zero_bytes(new_vox, COL_MAX_BYTES)
+        var new_bytes = mc * CHUNK_VOL
+        var new_vox = mem_malloc_u8(new_bytes)
+        mem_zero_bytes(new_vox, new_bytes)
         var old_bytes = Int(col.stored_chunks) * CHUNK_VOL
         mem_copy_bytes(new_vox, col.voxels, old_bytes)
         mem_free(col.voxels)
@@ -463,6 +685,11 @@ struct World:
         var col = self.grid.cols[unsafe_offset=slot]
         if cy < 0 or cy >= COL_CHUNKS:
             return
+        # edits happen within ray reach of the player, always inside the
+        # cave-mesh radius, so rebuilt meshes keep their cave stream
+        var ddx = cx - self.last_ccx
+        var ddz = cz - self.last_ccz
+        var want_caves = max(abs(ddx), abs(ddz)) <= CAVE_MESH_CHUNKS
         var nh = MeshNeighborhood(
             self.nh_scratch_ptrs, self.nh_scratch_stored,
             col.heights, col.heights, col.heights, col.heights,
@@ -471,8 +698,25 @@ struct World:
         )
         grid_fill_neighborhood(self.grid, nh, cx, cz)
         var rec = col.recs[unsafe_offset=cy]
-        rec_build_mesh(rec, nh, cy, self.mesh_upload)
+        if rec.is_empty:
+            return    # nothing solid in this vertical chunk: no mesh
+        rec_build_mesh(rec, nh, cy, self.mesh_upload, want_caves)
         col.recs[unsafe_offset=cy] = rec
+        # keep the per-column draw masks in sync with the rebuilt chunk
+        var sm = self.grid.cols[unsafe_offset=slot].surf_mask
+        var cm = self.grid.cols[unsafe_offset=slot].cave_mask
+        if rec.surf_count > 0:
+            sm |= 1 << cy
+        else:
+            sm &= ~(1 << cy)
+        if rec.cave_count > 0:
+            cm |= 1 << cy
+        else:
+            cm &= ~(1 << cy)
+        self.grid.cols[unsafe_offset=slot].surf_mask = sm
+        self.grid.cols[unsafe_offset=slot].cave_mask = cm
+        if want_caves:
+            self.grid.cols[unsafe_offset=slot].has_caves = True
 
     # ---- voxel edits (Minecraft-style digging / placing) ----
 
@@ -679,17 +923,26 @@ struct World:
                 col.heights, col.cx, col.cz,
             )
             grid_fill_neighborhood(self.grid, nh, cx, cz)
+            var smask = 0
+            var cmask = 0
             for cy in range(COL_CHUNKS):
                 var rec = col.recs[unsafe_offset=cy]
                 total += 1
                 if rec.is_empty:
                     continue
-                rec_build_mesh(rec, nh, cy, False)
+                rec_build_mesh(rec, nh, cy, False, True)
                 col.recs[unsafe_offset=cy] = rec
+                if rec.surf_count > 0:
+                    smask |= 1 << cy
+                if rec.cave_count > 0:
+                    cmask |= 1 << cy
                 sverts += rec.surf_count
                 cverts += rec.cave_count
                 if rec.surf_count != 0 or rec.cave_count != 0:
                     meshed += 1
+            self.grid.cols[unsafe_offset=i].surf_mask = smask
+            self.grid.cols[unsafe_offset=i].cave_mask = cmask
+            self.grid.cols[unsafe_offset=i].has_caves = True
         self.meshed_chunks = meshed
         self.total_vertices = sverts + cverts
         self.surface_vertices = sverts

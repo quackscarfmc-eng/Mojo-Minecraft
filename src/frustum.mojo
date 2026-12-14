@@ -19,8 +19,22 @@ struct Frustum(ImplicitlyCopyable):
         # derived from the ACTUAL framebuffer aspect (the monitor-derived
         # window is rarely exactly 16:9): a stale hardcoded aspect would
         # make the culler narrow/wide relative to the projection and
-        # chunks would pop at the left/right screen edges
+        # chunks would pop at the left/right screen edges. (Fields must
+        # be initialized inline -- a mut-self helper call is not allowed
+        # before the struct is fully constructed.)
         var half_y = V_FOV * 0.5
+        self.factor_y = 1.0 / cos(half_y)
+        self.tan_y = tan(half_y)
+
+        var tan_x = self.tan_y * aspect    # tan(half_x)
+        self.tan_x = tan_x
+        self.factor_x = sqrt(1.0 + tan_x * tan_x)    # 1 / cos(half_x)
+
+    def set_fov(mut self, aspect: Float64, vfov: Float64):
+        # re-derive from a (possibly sprint-widened) vertical FOV and the
+        # live framebuffer aspect, so the cull frustum always matches the
+        # projection exactly
+        var half_y = vfov * 0.5
         self.factor_y = 1.0 / cos(half_y)
         self.tan_y = tan(half_y)
 

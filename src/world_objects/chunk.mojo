@@ -63,11 +63,14 @@ def _upload(mut rec: ChunkRec, surface: Bool,
 
 
 def rec_build_mesh(mut rec: ChunkRec, nh: MeshNeighborhood, cy: Int,
-                   upload: Bool) raises:
+                   upload: Bool, want_caves: Bool = True) raises:
     # mesh the chunk at neighborhood center, vertical index cy. The rec
     # fields are updated through the value passed back by the caller
     # (value-semantics: the caller stores `rec` back into the column).
-    var (s_count, c_count, cave_data) = build_chunk_mesh(nh, cy)
+    # want_caves=False drops the cave stream (columns beyond
+    # CAVE_MESH_CHUNKS of the camera -- see chunk_mesh_builder and
+    # world._cave_rings; those vertices are never drawn).
+    var (s_count, c_count, cave_data) = build_chunk_mesh(nh, cy, want_caves)
     if upload:
         var surface_data = vke_scratch_u32(s_count * 4)
         _upload(rec, True, surface_data, s_count)
@@ -95,12 +98,16 @@ def rec_free_meshes(mut rec: ChunkRec) raises:
 def rec_render(rec: ChunkRec, cam: Camera, render_dist2: Float64,
                cam_underground: Bool, cave_dist2: Float64,
                cx: Int, cy: Int, cz: Int,
-               fade_lo: Float64, fade_hi: Float64) raises:
+               fade_lo: Float64, fade_hi: Float64,
+               fog_end2: Float64) raises:
     # fade_lo/hi: the "half-render" band boundaries in radial blocks --
     # chunks at fade_lo (the render-distance cutoff) draw fully opaque,
     # chunks at fade_hi draw at alpha 0, in between the per-draw alpha
     # slides continuously, so terrain materialises/dissolves gradually
     # past the cutoff instead of popping in and out of existence.
+    # fog_end2: squared radial distance where the fog is fully opaque
+    # (FOG-WALL CULL): a chunk's NEAREST bounding-box point past the fog
+    # end is invisible, so it is skipped without a draw call.
     if rec.is_empty:
         return
     if rec.surf_count == 0 and rec.cave_count == 0:
@@ -121,6 +128,22 @@ def rec_render(rec: ChunkRec, cam: Camera, render_dist2: Float64,
         if dist2 > cave_dist2:
             return
     elif dist2 > render_dist2:
+        return
+    # nearest bounding-box point of the chunk (per-axis clamp to the
+    # 32-block box around the center): the fog wall cull AND the fade
+    # alpha both key off it.
+    var qx = abs(dx) - 16.0
+    var qy = abs(dy) - 16.0
+    var qz = abs(dz) - 16.0
+    if qx < 0.0:
+        qx = 0.0
+    if qy < 0.0:
+        qy = 0.0
+    if qz < 0.0:
+        qz = 0.0
+    var near2 = qx * qx + qy * qy + qz * qz
+    # FOG-WALL CULL: fully-opaque fog hides everything past fog_end
+    if not cave_only and near2 > fog_end2:
         return
     if frustum_is_on_frustum(
         cam.frustum, cam.position, cam.forward, cam.up, cam.right,
@@ -143,16 +166,6 @@ def rec_render(rec: ChunkRec, cam: Camera, render_dist2: Float64,
         # player walks). Cave interiors stay opaque (sealed, near).
         var alpha = 1.0
         if not cave_only and fade_hi > fade_lo:
-            var qx = abs(dx) - 16.0
-            var qy = abs(dy) - 16.0
-            var qz = abs(dz) - 16.0
-            if qx < 0.0:
-                qx = 0.0
-            if qy < 0.0:
-                qy = 0.0
-            if qz < 0.0:
-                qz = 0.0
-            var near2 = qx * qx + qy * qy + qz * qz
             if near2 > 0.0:
                 var d = sqrt(near2)
                 alpha = (fade_hi - d) / (fade_hi - fade_lo)

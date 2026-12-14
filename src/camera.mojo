@@ -21,6 +21,9 @@ struct Camera(ImplicitlyCopyable):
     var m_proj: Mat4
     var m_view: Mat4
     var aspect: Float64          # framebuffer aspect (re-projection basis)
+    var fov_mult: Float64        # FOV multiplier (sprinting eases it toward
+                                 # MC_SPRINT_FOV_MULT like Minecraft's FOV
+                                 # effect; 1.0 = the base vertical FOV)
     var frustum: Frustum
 
     def __init__(out self, position: Vec3, yaw: Float64, pitch: Float64):
@@ -33,6 +36,7 @@ struct Camera(ImplicitlyCopyable):
         self.forward = vec3(0.0, 0.0, -1.0)
 
         self.aspect = ASPECT_RATIO
+        self.fov_mult = 1.0
         # Vulkan-native perspective (see glm.mojo mat4_perspective)
         self.m_proj = mat4_perspective(
             Float32(V_FOV), Float32(ASPECT_RATIO), Float32(NEAR), Float32(FAR)
@@ -40,6 +44,16 @@ struct Camera(ImplicitlyCopyable):
         self.m_view = mat4_identity()
 
         self.frustum = Frustum(ASPECT_RATIO)
+
+    def _rebuild_projection(mut self):
+        # projection + cull frustum from the CURRENT aspect and FOV
+        # multiplier (sprint zoom), kept in sync so the culler never pops
+        # chunks at the wider-angle screen edges
+        var vfov = V_FOV * self.fov_mult
+        self.m_proj = mat4_perspective(
+            Float32(vfov), Float32(self.aspect), Float32(NEAR), Float32(FAR)
+        )
+        self.frustum.set_fov(self.aspect, vfov)
 
     def set_aspect(mut self, aspect: Float64):
         # keep the projection + cull frustum in sync with the real
@@ -49,10 +63,20 @@ struct Camera(ImplicitlyCopyable):
         if abs(aspect - self.aspect) < 0.001:
             return
         self.aspect = aspect
-        self.m_proj = mat4_perspective(
-            Float32(V_FOV), Float32(aspect), Float32(NEAR), Float32(FAR)
-        )
-        self.frustum = Frustum(aspect)
+        self._rebuild_projection()
+
+    def set_fov_mult(mut self, mult: Float64):
+        # sprint FOV effect: rebuild the projection only when the eased
+        # multiplier actually moved (a handful of times per sprint)
+        var m = mult
+        if m < 0.5:
+            m = 0.5
+        if m > 2.0:
+            m = 2.0
+        if abs(m - self.fov_mult) < 0.0005:
+            return
+        self.fov_mult = m
+        self._rebuild_projection()
 
     def update(mut self):
         self.update_vectors()

@@ -6,20 +6,31 @@ A 1:1 translation of [StanislavPetrovV/Minecraft](https://github.com/StanislavPe
 (moderngl) replaced by a Vulkan backend — **now an infinite, streamed,
 procedurally generated world** (see the next section).
 
-Controls: **WASD + mouse + SPACE (jump)** in the default walk mode
-(with gravity and block collision — see below); **F** toggles the
-original free-fly camera (**WASDQE** + mouse). Block interaction works
-like Minecraft: **hold the LEFT mouse button to dig** the targeted block
-(each block type has its own break time and grows a crack overlay),
-**press/hold the RIGHT mouse button to place** the selected block against
-the face you are looking at (holding auto-places at Minecraft's 4
-blocks/s), and **keys 1-7 pick the block in hand** (the hotbar at the
-bottom of the screen shows the selection). **F11 toggles fullscreen**
-(borderless desktop) at any time, like Minecraft. **ESC opens the
-settings menu** (render-distance slider, GUI-scale slider, a Window row
-with WINDOWED / MAXIMIZED / FULLSCREEN buttons, RESUME and EXIT GAME)
-and pauses the player; quitting happens through the menu's EXIT GAME
-button or the window close button — ESC no longer quits the game.
+Controls: **WASD + mouse + SPACE (jump)** in the default walk mode,
+which now runs **Minecraft's actual Java Edition player physics 1:1**:
+fixed 20 TPS ticks with the vanilla constants — walk 4.317 blocks/s,
+sprint 5.612, sneak 1.295, jump apex 1.2522 blocks over 12 ticks — with
+the camera interpolated between ticks for smooth rendering at any
+frame rate. **Hold Left Ctrl (or double-tap W) to SPRINT**: +30%
+speed, a forward boost on sprint-jumps and a 10% wider FOV; cancelled
+by releasing W, sneaking, hitting a wall or entering water. **Hold
+Left/Right Shift to SNEAK**: 30% input, a 1.5-block hitbox with a
+crouched camera (1.27 eye height), and edge protection so you cannot
+walk off block edges while crouching. Bodies of water are now
+**swimmable** (Java water physics: sink slowly, hold SPACE to swim up,
+push against a shore to hop out). **F** toggles the original free-fly
+camera (**WASDQE** + mouse). Block interaction works like Minecraft:
+**hold the LEFT mouse button to dig** the targeted block (each block
+type has its own break time and grows a crack overlay), **press/hold
+the RIGHT mouse button to place** the selected block against the face
+you are looking at (holding auto-places at Minecraft's 4 blocks/s),
+and **keys 1-7 pick the block in hand** (the hotbar at the bottom of
+the screen shows the selection). **F11 toggles fullscreen** (borderless
+desktop) at any time, like Minecraft. **ESC opens the settings menu**
+(render-distance slider **2..64 chunks**, GUI-scale slider, a Window
+row with WINDOWED / MAXIMIZED / FULLSCREEN buttons, RESUME and EXIT
+GAME) and pauses the player; quitting happens through the menu's EXIT
+GAME button or the window close button — ESC no longer quits the game.
 
 ```
 Python + moderngl + pygame + numba + PyGLM + opensimplex
@@ -30,6 +41,206 @@ Mojo + Vulkan + SDL2  (all game logic in Mojo; a thin C shim performs the
                        raw Vulkan/SDL calls via dlopen, driven from Mojo
                        through Mojo 1.0's std.ffi external_call FFI)
 ```
+
+## Eleventh pass: water at 90%, continuous hold-space jumping, slimmer selection outline
+
+User request: *"Change the water height to be 90% of a block. Also
+allow for repeated jumping while holding down the jump key. Change the
+block outline to be less blocky and bold."*
+
+* **Water at 90% (`src/settings.mojo`).** `WATER_LINE` moves from
+  69.95 to **69.90** — the ocean surface now sits at 90% of the top
+  water block's height (block 69 spans y 69.0..70.0), between the
+  original 60% and v6-v7's 95%. The single constant drives the render
+  plane (the `Globals.params.x` uniform), the swim physics (`body_in_water`
+  / `water_column_floor`) and the terrain generator, so the whole
+  pipeline moved together. Verified: the headless water harness
+  (`tools/phys_water_test.mojo`) passes at sea level 69.9 (sink, swim
+  up, surface bobbing), and a pixel A/B of the same coastal view
+  before/after shows exactly one change — the near-shore waterline
+  pulled back down the beach (whole pixel strips that were water at
+  69.95 are exposed sand at 69.90), while sky, fog and terrain are
+  byte-identical.
+* **Continuous hold-space jumping (`src/player.mojo`).** The jump
+  cooldown (jumpTicks/noJumpTicks = 10) now counts down **every tick**,
+  exactly like vanilla `LivingEntity`, instead of only while grounded.
+  The 10-tick cooldown is shorter than the 12-tick airtime, so with
+  SPACE held it has always expired by landing and the next jump fires
+  the instant you touch the ground — the classic continuous hop rhythm
+  (v7 froze the countdown mid-air, which wedged a 10-tick ground pause
+  between hops; holding SPACE read as "jump once, then wait").
+  Verified in-game on the shipped binary (VKEY injection + per-frame
+  trace): **97 hops in 59.9 s = one hop every 0.599 s = 11.97 ticks**
+  (target 12.0), jump apex exactly **1.2522 blocks**, longest grounded
+  stretch a single sample (no stall) — matching `tools/mc_phys_sim.py`
+  tick for tick.
+* **Slimmer selection outline (`src/settings.mojo`).** The v7 on-texture
+  frame (12 triangle bars straddling the block edges) read as chunky
+  and over-bold: the bar cross-section drops from **0.05 to 0.02
+  blocks (40%)**. The frame still reads as a black border drawn ON the
+  block's own texture (nothing floats above the surface, buried edges
+  stay depth-occluded), but at close range it is a crisp ~4-5 px border
+  instead of v7's ~12 px slab, and the corner pads where three bars
+  meet no longer read as blocky. Verified by a same-camera pixel A/B:
+  the new outline is a strict subset of v7's — 3,788 black pixels
+  slimmed off, **zero** new black pixels (perfectly concentric shrink,
+  48.6% of v7's black-pixel count), and a VLM screenshot review
+  confirms the outline is present, ~4 px thick, on the texture, with
+  no other change in the scene.
+
+Regression: VKE_STREAM_TEST (all 25 checks) passes unchanged; the
+water harness passes; the jump trace matches the published constants
+(walk/sprint/sneak speeds and the sprint mechanics themselves are
+untouched).
+
+## Tenth pass: 1:1 Minecraft physics, sprint & sneak, bold on-texture selection outline, crisp pixel-art textures
+
+User request: *"The block selection boundary is still not very
+noticeable. Make the outline a bit bolder. Also change it so that it is
+overlayed on top of the texture instead of floating a few pixels
+above. Also change the texture filter to 'nearest' as it were to
+eliminate blurred textures and maintain a crisp pixel art style. The
+player physics is slightly over the top. Make a 1:1 implementation of
+Minecraft's player physics. Also implement sprinting and crouching."*
+
+* **1:1 player physics (`src/player.mojo`, `src/settings.mojo`).** The
+  v6 momentum model (48 blocks/s² ground acceleration, 5 blocks/s top
+  speed — tuned by feel) is replaced by a faithful port of Java
+  Edition's movement: physics run in **fixed 50 ms ticks (20 TPS)**
+  exactly like the real game, in per-tick units, and the renderer
+  **interpolates the camera between the last two tick positions** so
+  motion stays smooth at any frame rate while the simulation is
+  frame-rate independent. The tick order mirrors
+  `LivingEntity.travel`: accelerate (moveFlying, with the diagonal
+  normalization) → move (Entity.move's 0.98 horizontal scale) →
+  gravity (0.08/tick) + vertical drag (0.98) → horizontal drag
+  (slipperiness 0.6 × 0.91 = 0.546 on ground, 0.91 in air). Verified
+  against the published values by simulation
+  (`tools/mc_phys_sim.py`): **walk 4.317 blocks/s, sprint 5.612,
+  sneak 1.295, jump apex 1.2522 blocks over 12 ticks** — all exact
+  matches to the Minecraft Wiki. jumpTicks = 10 reproduces the
+  hold-space hopping rhythm.
+* **Sprinting.** Hold **Left Ctrl** or **double-tap W** (350 ms
+  window, both like vanilla): +30% acceleration, a 0.2 forward boost
+  on sprint-jumps, and the **sprint FOV effect** — the view widens
+  10% (eased 0.5/tick like the fovModifier lerp; the cull frustum
+  follows the projection so nothing pops at the edges). Sprinting
+  cancels on releasing W, sneaking, hitting a wall or entering
+  water, exactly like Java Edition.
+* **Sneaking.** Hold **Left/Right Shift**: input scales to 30%, the
+  hitbox shrinks to 1.5 blocks, the camera lowers to 1.27 eyes
+  (animated 0.5/tick), standing up is refused under a low ceiling,
+  and **maybeBackOffFromEdge** is ported: while crouched on the
+  ground the movement is backed off in 0.05 steps until support is
+  found within 0.6 below, so you cannot walk off block edges.
+* **Swimming.** The water plane is now a volume the player can
+  actually swim in, with the Java constants (accel 0.02, drag 0.8,
+  gravity 0.02, +0.04/tick while holding SPACE, and the 0.3 auto-hop
+  when pushing against a shore). A sealed cave under the ocean floor
+  correctly stays dry (the column's water floor is the seabed above
+  it), matching what is rendered.
+* **Bold, on-texture selection outline
+  (`src/meshes/cube_mesh.mojo`, `shaders/voxel_marker.vert`,
+  `src/world_objects/voxel_marker.mojo`).** The 1-px/2-px wireframe
+  is replaced by a **frame of 12 thin triangle bars**, one centered
+  on each cube edge: each bar straddles the block surface, so the
+  outline covers the outermost strip of the block's **own texture**
+  — it reads as a bold border drawn on the face instead of a hairline
+  floating a few pixels above it. Edges buried against solid
+  neighbors stay depth-occluded (the Minecraft rule). The three bar
+  families carry slightly different cross-sections so no two bars
+  ever share an exposed face plane (coplanar faces would z-fight),
+  and — unlike the v6 wide line — triangle bars render identically
+  on every GPU (lineWidth > 1 needs the optional Vulkan `wideLines`
+  feature, which not every device provides). The dig crack overlay
+  was likewise pulled flush onto the block faces (0.2% instead of 2%
+  inflation).
+* **Crisp pixel-art textures (`tools/pixelate_atlas.py`).** The
+  texture sampler was already NEAREST/NEAREST with maxLod=0 (no
+  sampling blur was possible) — the blur was in the shipped ART:
+  smooth 128×128 photographic tiles. Each tile is now box-filtered
+  down to **16×16 texels** (Minecraft's native resolution), quantized
+  to a small median-cut palette and magnified back with NEAREST:
+  every block face now renders as hard-edged pixel art at any
+  distance (per-tile unique colors dropped from ~900–3000 to ~12;
+  gradient coverage from 61% of pixel pairs to texel edges only).
+
+## Ninth pass: movement momentum, 64-chunk render distance, streaming perf rework
+
+User request: *"make the block outline a bit more obvious; add player
+physics so movement isn't instantaneous; analyse the codebase
+thoroughly and implement performance improvements to keep 100+ FPS at
+the highest render distance, and attempt 64 chunks while keeping 60+
+FPS; set the water height to ~95% of the top block."* Measured on the
+headless harness + Xvfb/lavapipe A/B runs (before -> after, same seed,
+same view, fully streamed):
+
+| metric (rd=12, steady state)          | before | after |
+|---------------------------------------|--------|-------|
+| streaming scan cost per frame (`world` phase) | 1.70 ms | **0.002 ms** |
+| draw calls per frame                  | 381    | **219** |
+| software-rasterized frame (lavapipe)  | 3.0 fps | **5.6 fps** |
+| column voxel memory                   | 576 KiB (fixed) | **~160 KiB (terrain-sized)** |
+
+What changed (see `REFACTORING.md` for the full analysis):
+
+* **Incremental streaming frontiers.** The three streaming scans
+  (generate / mesh / cave-remesh) re-walked EVERY Chebyshev ring around
+  the camera every frame — at 64 chunks that is ~19,000 columns x 3
+  scans = ~55,000 hash probes per frame just to discover there is
+  nothing to do. Each scan now caches the largest fully-done radius
+  (`gen_done_r` / `mesh_done_r` / `cave_done_r`) and only walks the
+  first possibly-incomplete ring outward; camera chunk crossings shrink
+  the caches by the move distance (an invariant: a column at new ring r
+  was at old ring <= r + move), and a render-distance change resets
+  them. The unload scan only re-runs when the camera actually crossed
+  a chunk boundary or the render distance changed.
+* **Cave-mesh gating.** Cave faces are only ever drawn while the
+  camera is underground and within 256 blocks, so meshing them for the
+  far field spent ~80% of all vertex memory on invisible geometry (at
+  64 chunks: ~6.4 GB of vertex buffers). Columns beyond a 12-chunk
+  radius of the camera are meshed surface-only; a background cave
+  frontier remeshes them (within the streaming budget) when the camera
+  approaches — long before it can be underground within the 8-chunk
+  cave draw radius.
+* **Fog-wall draw cull.** The fog is fully opaque at the render
+  distance cutoff, but the "half-render" fade band behind it was still
+  drawn (translucent, invisible). Chunk draws whose nearest bounding
+  box point lies past the fog end are skipped outright — ~43% fewer
+  draw calls at rd=12 and correspondingly less raster work.
+* **Render-loop bitmasks.** Each column now carries `surf_mask` /
+  `cave_mask` bitmaps of the vertical chunks that actually have mesh
+  data; the per-frame render loop iterates only the set bits (de Bruijn
+  lowest-set-bit) instead of probing all 18 records of all ~19k columns
+  (~347k rec_render calls/frame -> the ones that can draw).
+* **Terrain-sized column memory.** A column used to allocate the full
+  576 KiB (18 vertical chunks) and zero it; a typical column's terrain
+  only spans ~4-6 chunks. The voxel buffer is now allocated to the
+  column's measured terrain maximum (~160 KiB average; `grow_column`
+  still extends it when the player builds above the headroom). At 64
+  chunks this is the difference between 11 GB and ~3 GB of streaming
+  memory — and generation is ~13% faster (less zeroing).
+* **Frame-time-aware streaming budgets.** The gen/mesh per-frame
+  budgets were a fixed 4+4 ms — 80% of a 100 FPS frame on their own
+  while streaming. They now scale with the measured last-frame time
+  (30% share, clamped to [1.2, 4.5] ms, split 40/60 gen/mesh), so
+  streaming backs off when frames are slow and uses idle time when
+  they are fast.
+* **64-chunk render distance.** The slider now goes to 64 chunks
+  (2048 blocks; Minecraft itself caps at 32). Full 64-chunk streaming
+  needs ~4.6 GB RAM (vs ~3.8 GB for the OLD code at just 32 chunks —
+  twice the view distance in comparable memory) and fills in ~75 s of
+  background streaming behind the fog. `VKE_FPS_LOG=1` prints the
+  measured FPS to stderr; the window title always shows it.
+* **Selection outline: 2 px.** The block outline is now drawn with
+  `lineWidth = 2` (the Vulkan `wideLines` feature, enabled when the
+  device reports it — nearly universal on desktop GPUs; unsupported
+  devices keep a crisp 1 px line). Still thin, still pure black, still
+  depth-occluded against solid neighbours — just visible.
+* **Water at 95%.** The water surface sits at `WATER_LINE =
+  69.95` — 95% of the top water block's height (block 69 spans y
+  69.0-70.0) instead of the previous 60% — so the ocean fills the top
+  block almost fully, like Minecraft.
 
 ## Random worlds, taller mountains, real depth + Minecraft block mechanics
 
@@ -1040,7 +1251,13 @@ installed by `./build.sh`).
   was caught and is kept as a regression tripwire).
 * `VKE_KEYDOWN="26,44"` — deterministic key injection for headless
   testing (W + SPACE above); when set, only the listed scancodes read as
-  held.
+  held. `VKE_KEYDOWN_RELEASE=<frame>` stops the injection after that
+  many event polls (press-hold-release sequences; used to verify the
+  momentum physics: the velocity ramp 0 -> 5 b/s, the plateau, and the
+  ~0.14 s friction skid on release).
+* `VKE_FPS_LOG=1` — print the measured FPS and average frame time to
+  stderr every 0.5 s (headless performance runs, where the window
+  title is not observable).
 * `VKE_MOUSE="dx,dy,nf"` — deterministic *mouse-motion* injection:
   reports (dx, dy) for the first nf frames then zero (camera-look
   reproduction: e.g. `VKE_MOUSE="0,500,1"` pitches the view down ~57°).

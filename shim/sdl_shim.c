@@ -206,6 +206,14 @@ void vke_sdl_alert(const char *title, const char *msg)
 static long g_poll_count = 0;
 static long g_hold_lmb_from = -1, g_hold_lmb_to = -1;
 
+/* VKE_KEYDOWN frame-counter state (shared between vke_poll_events,
+ * which ticks exactly once per frame, and vke_key_down, whose queries
+ * happen several times per frame and must not advance the counter) */
+static int g_inject_keys[16];
+static int g_inject_count = -1;        /* -1 = not parsed yet */
+static long g_inject_release = -2;     /* -2 = not parsed, -1 = never */
+static long g_inject_frames = 0;       /* polls since injection began */
+
 int vke_poll_events(void)
 {
     int bits = 0;
@@ -218,6 +226,11 @@ int vke_poll_events(void)
     static char click_side[16];   /* 'l' or 'r' */
     static int click_count = -1;
     static long polls = 0;
+    static long keydown_polls = 0;   /* own base: `polls` below is
+                                      * incremented twice per call
+                                      * (VKE_CLICK legacy semantics) */
+    keydown_polls++;
+    g_inject_frames = keydown_polls; /* VKE_KEYDOWN_RELEASE frame base */
     if (click_count < 0) {
         click_count = 0;
         const char *e = getenv("VKE_CLICK");
@@ -331,27 +344,35 @@ int vke_poll_events(void)
 int vke_key_down(int scancode)
 {
     /* VKE_KEYDOWN="26,44": deterministic key injection for headless
-     * testing -- when set, only the listed scancodes read as held */
-    static int inject_keys[16];
-    static int inject_count = -1; /* -1 = not parsed yet */
-    if (inject_count < 0) {
-        inject_count = 0;
+     * testing -- when set, only the listed scancodes read as held.
+     * VKE_KEYDOWN_RELEASE=<frame> stops the injection after that many
+     * polled frames (drives press-hold-release sequences for the
+     * momentum-physics verification: accel ramp, plateau, skid). */
+    if (g_inject_count < 0) {
+        g_inject_count = 0;
         const char *e = getenv("VKE_KEYDOWN");
         if (e) {
             const char *p = e;
-            while (*p && inject_count < 16) {
+            while (*p && g_inject_count < 16) {
                 char *end;
                 long v = strtol(p, &end, 10);
                 if (end == p) break;
-                inject_keys[inject_count++] = (int)v;
+                g_inject_keys[g_inject_count++] = (int)v;
                 p = end;
                 if (*p == ',') p++;
             }
         }
     }
-    if (inject_count > 0) {
-        for (int i = 0; i < inject_count; i++)
-            if (inject_keys[i] == scancode) return 1;
+    if (g_inject_release == -2) {
+        g_inject_release = -1;
+        const char *r = getenv("VKE_KEYDOWN_RELEASE");
+        if (r) g_inject_release = strtol(r, NULL, 10);
+    }
+    if (g_inject_count > 0) {
+        if (g_inject_release >= 0 && g_inject_frames > g_inject_release)
+            return 0;   /* released: the real keyboard state applies */
+        for (int i = 0; i < g_inject_count; i++)
+            if (g_inject_keys[i] == scancode) return 1;
         return 0;
     }
 

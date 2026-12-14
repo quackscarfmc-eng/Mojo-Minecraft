@@ -21,6 +21,7 @@
 # (see chunk_mesh_builder.mojo).
 
 from std.sys import size_of
+from std.utils import StaticTuple
 
 from glm import Vec3, vec3
 from settings import (
@@ -77,6 +78,23 @@ struct ChunkColumn(ImplicitlyCopyable):
     var stored_chunks: Int32   # vertical chunks with allocated bytes
     var gen_mask: Int          # bit cy: generation filled chunk cy
     var meshed: Bool           # all non-empty recs have meshes
+    # PERF (render loop): bitmaps of the vertical chunks that actually
+    # carry mesh data -- surf_mask: chunk has a surface-stream mesh
+    # (always-drawn terrain skin), cave_mask: chunk has a cave-stream
+    # mesh (drawn only underground). world.render() iterates ONLY the
+    # set bits instead of probing all 18 records per column per frame
+    # (~19k columns at 64-chunk render distance: the old 347k
+    # rec_render calls/frame collapse to the ones that can draw).
+    var surf_mask: Int
+    var cave_mask: Int
+    # CAVE-MESH GATING: cave faces are only meshed within
+    # CAVE_MESH_CHUNKS of the camera (they are never drawn further
+    # away, so those vertices would be pure memory waste: ~80% of all
+    # vertex memory at large render distances). has_caves records
+    # whether the column's meshes were built WITH its cave stream; the
+    # streaming pass remeshes columns whose want changes
+    # (world._cave_rings).
+    var has_caves: Bool
     var voxels: Pointer[UInt8, MutUntrackedOrigin]
     var heights: Pointer[Int32, MutUntrackedOrigin]   # 32 x 32 surface
     var recs: Pointer[ChunkRec, MutUntrackedOrigin]   # COL_CHUNKS entries
@@ -88,6 +106,9 @@ struct ChunkColumn(ImplicitlyCopyable):
         self.stored_chunks = 0
         self.gen_mask = 0
         self.meshed = False
+        self.surf_mask = 0
+        self.cave_mask = 0
+        self.has_caves = False
         self.voxels = mem_malloc_u8(1)
         self.heights = mem_malloc_i32(1)
         self.recs = mem_malloc_u8(
@@ -99,27 +120,50 @@ struct ChunkColumn(ImplicitlyCopyable):
 
 
 def column_alloc(cx: Int, cz: Int) raises -> ChunkColumn:
-    # a live, fully-initialized column for (cx, cz): real voxel /
-    # heights / chunk-record buffers, voxels + records zeroed (air above
-    # the surface is implicit, and all mesh handles start at 0 = none).
-    # terrain_gen.generate_column fills the voxels and heights.
+    # a live, fully-initialized column for (cx, cz): real heights /
+    # chunk-record buffers, records zeroed (all mesh handles start at 0
+    # = none). The VOXEL buffer is deliberately NOT allocated here:
+    # terrain_gen.generate_column allocates exactly `stored_chunks`
+    # worth of bytes (the local terrain max + headroom, ~4-6 chunks of
+    # the 18 possible) once the height pass has determined it -- at 64
+    # chunk render distance the streamed pool holds ~19k columns, and a
+    # full 576 KiB per column would be 11 GB of mostly-wasted zeroes.
+    # Until then the column carries its 1-byte sentinel (stored_chunks
+    # = 0, every voxel read above the stored range is implicit air via
+    # grid_voxel_id), and column_alloc_voxels releases the sentinel in
+    # the same call that installs the real buffer (so no pointer is
+    # ever freed twice).
     var col = ChunkColumn()          # sentinels immediately replaced
-    mem_free(col.voxels)
     mem_free(col.heights)
     mem_free(col.recs)
     col.cx = Int32(cx)
     col.cz = Int32(cz)
-    col.voxels = mem_malloc_u8(COL_MAX_BYTES)
     col.heights = mem_malloc_i32(CHUNK_AREA)
     col.recs = mem_malloc_u8(
         size_of[ChunkRec]() * COL_CHUNKS
     ).unsafe_bitcast[ChunkRec]()
-    mem_zero_bytes(col.voxels, COL_MAX_BYTES)
     mem_zero_bytes(
         col.recs.unsafe_bitcast[UInt8](),
         size_of[ChunkRec]() * COL_CHUNKS,
     )
     return col
+
+
+def column_alloc_voxels(mut col: ChunkColumn, stored_chunks: Int) raises:
+    # give a freshly-created column its real voxel storage: exactly
+    # stored_chunks * CHUNK_VOL bytes, zeroed (air). Called ONCE by
+    # terrain_gen.generate_column after the height pass determines the
+    # column's terrain maximum; world.grow_column reallocates upward
+    # when the player builds above the natural headroom.
+    var sc = stored_chunks
+    if sc < 1:
+        sc = 1
+    if sc > COL_CHUNKS:
+        sc = COL_CHUNKS
+    mem_free(col.voxels)   # release the 1-byte sentinel
+    col.voxels = mem_malloc_u8(sc * CHUNK_VOL)
+    mem_zero_bytes(col.voxels, sc * CHUNK_VOL)
+    col.stored_chunks = Int32(sc)
 
 
 struct WorldGrid(ImplicitlyCopyable):
@@ -161,6 +205,26 @@ def ring_len(r: Int) -> Int:
     if r == 0:
         return 1
     return 8 * r
+
+
+# PERF (render loop): de Bruijn table for O(1) "index of the lowest
+# set bit" -- iterating a column's surf/cave chunk bitmasks touches only
+# the set bits (the chunks that actually have a mesh), instead of
+# probing all 18 records of every loaded column every frame.
+comptime DEBRUIJN_BIT: UInt32 = 0x07C4ACDD
+comptime DEBRUIJN_TABLE = StaticTuple[
+    Int, 32,
+](
+    0, 1, 10, 2, 11, 14, 22, 3, 30, 12, 15, 17, 19, 23, 26, 4,
+    31, 9, 13, 21, 29, 16, 18, 25, 8, 20, 28, 24, 7, 27, 6, 5,
+)
+
+
+def bit_index_lowest(v: Int) -> Int:
+    # v must be a nonzero power of two (fits in 32 bits): its exponent
+    var t = UInt32(v)
+    var r = Int((t * DEBRUIJN_BIT) >> 27)
+    return DEBRUIJN_TABLE[r]
 
 
 def ring_cell(r: Int, k: Int) -> Tuple[Int, Int]:
